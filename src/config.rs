@@ -10,13 +10,18 @@
 use std::time::Duration;
 
 use http::HeaderMap;
-use snafu::Snafu;
 
 use crate::{
     cookie::CookieName,
     core::EndpointUrl,
     engine::{is_cross_site_request, is_navigation_request},
 };
+
+mod error;
+mod route_path;
+
+pub use error::ConfigError;
+pub use route_path::{InvalidRoutePath, RoutePath};
 
 /// Which requests count as user activity for liveness tracking; only activity
 /// advances `last_active` (idle expiry runs regardless). Classified from
@@ -83,237 +88,6 @@ impl SessionLifetime {
             Self::DelegatedToAuthorizationServer => None,
             Self::Bounded(d) => Some(d),
         }
-    }
-}
-
-/// Configuration errors from building a [`LoginConfig`], [`LogoutConfig`], or
-/// [`LoginEngine`](crate::engine::LoginEngine).
-#[derive(Debug, Snafu)]
-#[non_exhaustive]
-pub enum ConfigError {
-    /// The `callback_path` is invalid.
-    #[snafu(display("invalid callback_path {path:?}: {reason}"))]
-    InvalidCallbackPath {
-        /// The offending path.
-        path: String,
-        /// Why the path was rejected.
-        reason: &'static str,
-    },
-    /// The `base_path` is invalid.
-    #[snafu(display("invalid base_path {path:?}: {reason}"))]
-    InvalidBasePath {
-        /// The offending path.
-        path: String,
-        /// Why the path was rejected.
-        reason: &'static str,
-    },
-    /// The `strip_prefix` is invalid.
-    #[snafu(display("invalid strip_prefix {prefix:?}: {reason}"))]
-    InvalidStripPrefix {
-        /// The offending prefix.
-        prefix: String,
-        /// Why the prefix was rejected.
-        reason: &'static str,
-    },
-    /// The logout `path` is invalid.
-    #[snafu(display("invalid logout path {path:?}: {reason}"))]
-    InvalidLogoutPath {
-        /// The offending path.
-        path: String,
-        /// Why the path was rejected.
-        reason: &'static str,
-    },
-    /// The `post_logout_redirect_uri` is invalid.
-    #[snafu(display("invalid post_logout_redirect_uri {url:?}: {reason}"))]
-    InvalidPostLogoutRedirectUri {
-        /// The offending URL.
-        url: String,
-        /// Why the URL was rejected.
-        reason: &'static str,
-    },
-    /// The `login_cookie_prefix` is invalid.
-    #[snafu(display("invalid login_cookie_prefix {prefix:?}: {reason}"))]
-    InvalidLoginCookiePrefix {
-        /// The offending prefix.
-        prefix: String,
-        /// Why the prefix was rejected.
-        reason: &'static str,
-    },
-    /// The session cookie's `Path` does not cover an engine route that needs
-    /// to observe or clear it.
-    #[snafu(display(
-        "invalid session cookie path {path:?}: it must cover the browser-facing {route} path {route_path:?}"
-    ))]
-    InvalidSessionCookiePath {
-        /// The configured session-cookie path.
-        path: String,
-        /// The engine route the cookie must cover (`"callback"` or `"logout"`).
-        route: &'static str,
-        /// The browser-facing route path.
-        route_path: String,
-    },
-    /// A duration setting holds an invalid value (e.g. zero).
-    #[snafu(display("invalid {field}: {reason}"))]
-    InvalidDuration {
-        /// The name of the offending field.
-        field: &'static str,
-        /// Why the value was rejected.
-        reason: &'static str,
-    },
-    /// The grant's `redirect_uri` is not a usable absolute URL, so the engine
-    /// cannot reconstruct the client-facing base URL from it. Checked when
-    /// building a [`LoginEngine`](crate::engine::LoginEngine).
-    #[snafu(display("invalid redirect_uri {url:?}: {reason}"))]
-    InvalidRedirectUri {
-        /// The offending URL.
-        url: String,
-        /// Why the URL was rejected.
-        reason: &'static str,
-    },
-}
-
-/// A validated ASCII request path or path prefix, cookie- and header-safe by
-/// construction: starts with `/` and contains no `?`, `#`, `;`, control
-/// characters, or non-ASCII bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoutePath(String);
-
-impl RoutePath {
-    /// Validates `path` (must be ASCII and start with `/`; no `?`, `#`, `;`, or
-    /// control chars) and wraps it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InvalidRoutePath`] with the offending value and reason.
-    pub fn new(path: impl Into<String>) -> Result<Self, InvalidRoutePath> {
-        let path = path.into();
-        if !path.starts_with('/') {
-            return Err(InvalidRoutePath {
-                path,
-                reason: "must start with '/'",
-            });
-        }
-        if path.contains('?') || path.contains('#') || path.contains(';') {
-            return Err(InvalidRoutePath {
-                path,
-                reason: "must not contain '?', '#', or ';'",
-            });
-        }
-        if path.bytes().any(|b| b.is_ascii_control()) {
-            return Err(InvalidRoutePath {
-                path,
-                reason: "must not contain ASCII control characters",
-            });
-        }
-        if !path.is_ascii() {
-            return Err(InvalidRoutePath {
-                path,
-                reason: "must contain only ASCII characters; percent-encode non-ASCII path bytes",
-            });
-        }
-        Ok(Self(path))
-    }
-
-    /// Validates `path`, mapping a rejection through `make_error`.
-    fn validated(
-        path: String,
-        make_error: impl FnOnce(String, &'static str) -> ConfigError,
-    ) -> Result<Self, ConfigError> {
-        Self::new(path).map_err(|InvalidRoutePath { path, reason }| make_error(path, reason))
-    }
-
-    /// The validated path as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Removes this path prefix from `path` when it ends on a path-segment
-    /// boundary. The returned path always starts with `/`.
-    ///
-    /// `/app` therefore matches `/app` and `/app/page`, but not
-    /// `/application`. A root prefix is a no-op, while a trailing slash in the
-    /// prefix is retained as the returned path's leading slash.
-    pub(crate) fn strip_from<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let prefix = self.as_str();
-
-        if prefix == "/" {
-            return path.starts_with('/').then_some(path);
-        }
-
-        let remainder = path.strip_prefix(prefix)?;
-        if prefix.ends_with('/') {
-            return Some(&path[prefix.len() - 1..]);
-        }
-        if remainder.is_empty() {
-            return Some(&path[..1]);
-        }
-        remainder.starts_with('/').then_some(remainder)
-    }
-
-    /// The root path `/`. Infallible — `/` is always cookie- and header-safe.
-    #[must_use]
-    pub fn root() -> Self {
-        Self("/".to_owned())
-    }
-}
-
-/// Error returned by [`RoutePath::new`] when a path fails validation.
-#[derive(Debug, Clone, PartialEq, Eq, Snafu)]
-#[snafu(display("invalid route path {path:?}: {reason}"))]
-pub struct InvalidRoutePath {
-    /// The offending path.
-    pub path: String,
-    /// Why the path was rejected.
-    pub reason: &'static str,
-}
-
-// `TryFrom`, not `From`: validation is fallible, so an infallible `From` would
-// have to panic. These mirror [`RoutePath::new`] for `?`/`try_into()` callers.
-impl TryFrom<String> for RoutePath {
-    type Error = InvalidRoutePath;
-    fn try_from(path: String) -> Result<Self, Self::Error> {
-        Self::new(path)
-    }
-}
-
-impl TryFrom<&str> for RoutePath {
-    type Error = InvalidRoutePath;
-    fn try_from(path: &str) -> Result<Self, Self::Error> {
-        Self::new(path)
-    }
-}
-
-// Enables `"/scope".parse::<RoutePath>()` and inference at call sites that
-// expect a `RoutePath` (e.g. the `cookie_path` builder setters).
-impl std::str::FromStr for RoutePath {
-    type Err = InvalidRoutePath;
-    fn from_str(path: &str) -> Result<Self, Self::Err> {
-        Self::new(path)
-    }
-}
-
-impl std::fmt::Display for RoutePath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for RoutePath {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl PartialEq<str> for RoutePath {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl PartialEq<&str> for RoutePath {
-    fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
     }
 }
 
@@ -506,7 +280,13 @@ pub struct LoginConfig {
     /// [`SessionLifetime`]. Idle timeout is configured separately, on the
     /// liveness store.
     pub session_lifetime: SessionLifetime,
-    /// Which requests count as user activity. Only affects sessions with a
+    mod error;
+mod route_path;
+
+pub use error::ConfigError;
+pub use route_path::{InvalidRoutePath, RoutePath};
+
+/// Which requests count as user activity. Only affects sessions with a
     /// liveness store. Defaults to [`ActivityPolicy::FirstParty`].
     pub activity_policy: ActivityPolicy,
     /// Maximum proactive refresh margin before token expiry. Defaults to 30
@@ -638,7 +418,13 @@ impl LoginConfig {
         /// [`SessionLifetime`] for what each choice implies. Required — there
         /// is no default.
         session_lifetime: SessionLifetime,
-        /// Which requests count as user activity. Defaults to
+        mod error;
+mod route_path;
+
+pub use error::ConfigError;
+pub use route_path::{InvalidRoutePath, RoutePath};
+
+/// Which requests count as user activity. Defaults to
         /// [`ActivityPolicy::FirstParty`].
         #[builder(default)]
         activity_policy: ActivityPolicy,
