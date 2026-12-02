@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use http::HeaderMap;
 use huskarl_crypto_native::aead::AesGcmKey;
@@ -19,10 +19,16 @@ use crate::{
 // ── Cipher / fixtures ─────────────────────────────────────────────────
 
 fn test_state() -> SessionState {
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     SessionState::builder()
-        .token_expiry(now + Duration::from_hours(1))
+        .upstream_tokens(
+            crate::UpstreamTokens::builder()
+                .access_token(crate::core::secrets::SecretString::new("test-access"))
+                .token_expiry(now + Duration::from_hours(1))
+                .build(),
+        )
         .created_at(now)
+        .expire_at(now + Duration::from_hours(24))
         .build()
 }
 
@@ -108,6 +114,7 @@ async fn session_policy_allows_callback_outside_path_but_rejects_logout() {
         .apply_session_policy(
             &SessionPolicy::builder()
                 .secure(true)
+                .max_lifetime(Duration::from_hours(8))
                 .browser_callback_path("/callback".parse().unwrap())
                 .build(),
         )
@@ -117,6 +124,7 @@ async fn session_policy_allows_callback_outside_path_but_rejects_logout() {
         .apply_session_policy(
             &SessionPolicy::builder()
                 .secure(true)
+                .max_lifetime(Duration::from_hours(8))
                 .browser_callback_path("/app/callback".parse().unwrap())
                 .browser_logout_path("/logout".parse().unwrap())
                 .build(),
@@ -191,16 +199,13 @@ async fn secure_subpath_store_emits_secure_prefixed_cookies() {
 }
 
 #[tokio::test]
-async fn session_policy_clamps_max_age_to_bounded_lifetime() {
-    // The engine stamps the Bounded cap at construction; the default
+async fn session_policy_clamps_max_age_to_max_lifetime() {
+    // The engine stamps the absolute cap at construction; the default
     // 400-day Max-Age must come down to it so no cookie outlives the
     // session.
     let mut store = test_store().await;
-    SessionDriver::apply_session_policy(
-        &mut store,
-        &test_session_policy(Some(Duration::from_hours(8))),
-    )
-    .unwrap();
+    SessionDriver::apply_session_policy(&mut store, &test_session_policy(Duration::from_hours(8)))
+        .unwrap();
     let cookies = store
         .save_session(&CookieSession(test_state()), &HeaderMap::new())
         .await
@@ -214,16 +219,15 @@ async fn session_policy_clamps_max_age_to_bounded_lifetime() {
 
 #[tokio::test]
 async fn save_uses_remaining_absolute_lifetime_not_the_original_cap() {
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let created_at = now - Duration::from_hours(2);
     let state = SessionState::builder()
-        .token_expiry(now + Duration::from_hours(1))
         .created_at(created_at)
         .expire_at(created_at + Duration::from_hours(8))
         .build();
     let mut store = test_store().await;
     store
-        .apply_session_policy(&test_session_policy(Some(Duration::from_hours(8))))
+        .apply_session_policy(&test_session_policy(Duration::from_hours(8)))
         .unwrap();
 
     let cookies = store
@@ -252,11 +256,8 @@ async fn session_policy_keeps_shorter_configured_max_age() {
         .cookie_path("/".parse().unwrap())
         .max_age(Duration::from_hours(1))
         .build();
-    SessionDriver::apply_session_policy(
-        &mut store,
-        &test_session_policy(Some(Duration::from_hours(8))),
-    )
-    .unwrap();
+    SessionDriver::apply_session_policy(&mut store, &test_session_policy(Duration::from_hours(8)))
+        .unwrap();
     let cookies = store
         .save_session(&CookieSession(test_state()), &HeaderMap::new())
         .await
@@ -648,10 +649,10 @@ async fn save_then_load_roundtrips_state() {
 
     // SessionState serializes timestamps as unix seconds, so compare at
     // second precision.
-    let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let secs = |t: Timestamp| t.as_second();
     assert_eq!(
-        secs(loaded.state().token_expiry),
-        secs(original_state.token_expiry)
+        secs(loaded.upstream_tokens().unwrap().token_expiry),
+        secs(original_state.upstream_tokens.unwrap().token_expiry)
     );
     assert_eq!(
         secs(loaded.state().created_at),
@@ -664,7 +665,7 @@ async fn save_then_load_roundtrips_frozen_expire_at() {
     let store = test_store().await;
     let mut state = test_state();
     let deadline = state.created_at + Duration::from_hours(8);
-    state.expire_at = Some(deadline);
+    state.expire_at = deadline;
 
     let set_cookies = store
         .save_session(&CookieSession(state), &HeaderMap::new())
@@ -677,8 +678,8 @@ async fn save_then_load_roundtrips_frozen_expire_at() {
         .into_valid()
         .expect("session loads");
 
-    let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-    assert_eq!(loaded.state().expire_at.map(secs), Some(secs(deadline)));
+    let secs = |t: Timestamp| t.as_second();
+    assert_eq!(secs(loaded.state().expire_at), secs(deadline));
 }
 
 #[tokio::test]
@@ -689,13 +690,14 @@ async fn delayed_refresh_delivery_reproduces_token_regression() {
     use crate::test_support::rotating_token_response;
 
     let store = test_store().await;
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let lifetime = Duration::from_hours(1);
     let initial = rotating_token_response("token-0", now);
     let first = rotating_token_response("token-1", now);
     let second = rotating_token_response("token-2", now + lifetime);
-    let mut session = CookieSession(test_state());
-    session.apply_refresh(&initial, lifetime);
+    let mut state = test_state();
+    state.apply_refresh(&initial, lifetime);
+    let session = CookieSession(state);
     let mut jar = std::collections::BTreeMap::new();
     let initial_cookies = store
         .save_session(&session, &HeaderMap::new())
@@ -714,8 +716,14 @@ async fn delayed_refresh_delivery_reproduces_token_regression() {
         .await
         .into_valid()
         .unwrap();
-    assert_eq!(a.refresh_token(), initial.refresh_token());
-    assert_eq!(b.refresh_token(), initial.refresh_token());
+    assert_eq!(
+        a.upstream_tokens().unwrap().refresh_token.as_ref(),
+        initial.refresh_token()
+    );
+    assert_eq!(
+        b.upstream_tokens().unwrap().refresh_token.as_ref(),
+        initial.refresh_token()
+    );
     let cookies_a = store
         .apply_refresh_and_save(&mut a, &first, 0, lifetime, &original_headers)
         .await
@@ -732,7 +740,10 @@ async fn delayed_refresh_delivery_reproduces_token_regression() {
         .await
         .into_valid()
         .unwrap();
-    assert_eq!(c.refresh_token(), first.refresh_token());
+    assert_eq!(
+        c.upstream_tokens().unwrap().refresh_token.as_ref(),
+        first.refresh_token()
+    );
     let cookies_c = store
         .apply_refresh_and_save(&mut c, &second, 0, lifetime, &newer_headers)
         .await
@@ -743,7 +754,10 @@ async fn delayed_refresh_delivery_reproduces_token_regression() {
         .await
         .into_valid()
         .unwrap();
-    assert_eq!(newer.refresh_token(), second.refresh_token());
+    assert_eq!(
+        newer.upstream_tokens().unwrap().refresh_token.as_ref(),
+        second.refresh_token()
+    );
 
     // Both saves have already succeeded. Delivering B's older response
     // last restores token 1, which still decrypts as a valid session.
@@ -753,8 +767,14 @@ async fn delayed_refresh_delivery_reproduces_token_regression() {
         .await
         .into_valid()
         .unwrap();
-    assert_eq!(regressed.refresh_token(), first.refresh_token());
-    assert!(regressed.token_expiry() < newer.token_expiry());
+    assert_eq!(
+        regressed.upstream_tokens().unwrap().refresh_token.as_ref(),
+        first.refresh_token()
+    );
+    assert!(
+        regressed.upstream_tokens().unwrap().token_expiry
+            < newer.upstream_tokens().unwrap().token_expiry
+    );
 }
 
 // ── SessionEnricher / CookiePayload ───────────────────────────────────
@@ -914,7 +934,10 @@ fn completed_with_email(email: &str) -> CompletedLogin {
         .access_token(crate::core::secrets::SecretString::new("access-token"))
         .token_type("Bearer")
         .build()
-        .into_token_response(None, SystemTime::now())
+        .into_token_response_with_receipt(
+            None,
+            crate::test_support::token_receipt(Timestamp::now()),
+        )
         .unwrap();
     let mut claims = crate::client::token::id_token::IdTokenClaims::default();
     claims.profile.email = Some(email.to_owned());
@@ -947,11 +970,7 @@ async fn build_with_claims_maps_id_token_claims_into_session() {
     assert_session_driver(&store);
 
     let (session, cookies) = store
-        .create(
-            completed_with_email("user@example.com"),
-            Duration::from_hours(1),
-            &HeaderMap::new(),
-        )
+        .create(completed_with_email("user@example.com"), &HeaderMap::new())
         .await
         .expect("create succeeds");
     assert_eq!(session.email, "user@example.com");
@@ -984,11 +1003,7 @@ async fn build_with_claims_error_fails_session_creation() {
     // The session types here aren't `Debug`, so assert on the `Err` arm
     // directly rather than via `expect_err`.
     let result = store
-        .create(
-            completed_with_email("user@example.com"),
-            Duration::from_hours(1),
-            &HeaderMap::new(),
-        )
+        .create(completed_with_email("user@example.com"), &HeaderMap::new())
         .await;
     assert!(
         matches!(&result, Err(e)

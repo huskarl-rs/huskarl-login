@@ -17,9 +17,11 @@ use crate::{
     engine::{is_cross_site_request, is_navigation_request},
 };
 
+mod auth_requirements;
 mod error;
 mod route_path;
 
+pub use auth_requirements::{AuthRequirements, AuthRequirementsError};
 pub use error::ConfigError;
 pub use route_path::{InvalidRoutePath, RoutePath};
 
@@ -51,75 +53,106 @@ impl ActivityPolicy {
     }
 }
 
-/// Which party bounds the session's absolute lifetime. Required by
-/// [`LoginConfig::builder`] — there is no default, so every deployment states
-/// its choice in code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionLifetime {
-    /// The **authorization server (AS)** bounds the session: it lives exactly
-    /// as long as the AS keeps honoring the refresh token (re-verified on every
-    /// token refresh), and this crate imposes no cap of its own; storage
-    /// stays bounded by the external-store activity horizon.
-    /// Provides no re-authentication freshness and no cookie-theft
-    /// containment — see [the session
-    /// model](crate::_docs::explanation::session_model) for when to choose
-    /// delegation and what to verify about the AS first.
-    DelegatedToAuthorizationServer,
-    /// This crate bounds the session: it is torn down this long after login
-    /// ([`MaxLifetime`](crate::TeardownReason::MaxLifetime)), regardless of
-    /// activity or AS policy. Must be non-zero. The only crate-side lifetime
-    /// bound for cookie sessions.
-    ///
-    /// The deadline is frozen into each session at login
-    /// ([`SessionState::expire_at`](crate::SessionState)), making cap changes
-    /// one-directional for existing sessions: lowering applies immediately,
-    /// raising reaches new logins only — see [the session
-    /// model](crate::_docs::explanation::session_model).
-    Bounded(Duration),
+/// Configuration for retaining and refreshing upstream OAuth 2.0 access tokens.
+///
+/// Attach this to [`LoginConfig::upstream_tokens`] when the application or
+/// reverse proxy requires a valid access token to call upstream APIs. When
+/// omitted, the engine operates in login-only mode: no access or refresh tokens
+/// are persisted in the session and no token refreshes are performed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpstreamTokensConfig {
+    /// Maximum proactive refresh margin before access-token expiry. Defaults
+    /// to 30 seconds. Each load independently samples a threshold between 75%
+    /// and 100% of this margin (22.5–30 seconds by default), reducing
+    /// synchronized refresh attempts. Expired tokens are always due; zero
+    /// disables proactive refresh.
+    pub refresh_margin: Duration,
+    /// Lifetime assumed when the token response omits `expires_in`. Defaults
+    /// to 1 hour.
+    pub default_token_lifetime: Duration,
 }
 
-impl SessionLifetime {
-    /// The crate-enforced cap: `Some` for [`Bounded`](Self::Bounded), `None`
-    /// for
-    /// [`DelegatedToAuthorizationServer`](Self::DelegatedToAuthorizationServer).
-    #[must_use]
-    pub fn bound(self) -> Option<Duration> {
-        match self {
-            Self::DelegatedToAuthorizationServer => None,
-            Self::Bounded(d) => Some(d),
+impl Default for UpstreamTokensConfig {
+    fn default() -> Self {
+        Self {
+            refresh_margin: Duration::from_secs(30),
+            default_token_lifetime: Duration::from_hours(1),
         }
+    }
+}
+
+#[bon::bon]
+impl UpstreamTokensConfig {
+    /// Builds an [`UpstreamTokensConfig`], validating its durations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidDuration`] if `default_token_lifetime` is
+    /// zero or `refresh_margin >= default_token_lifetime`.
+    #[builder]
+    pub fn new(
+        /// Maximum proactive refresh margin before access-token expiry.
+        /// Defaults to 30 seconds.
+        #[builder(default = Duration::from_secs(30))]
+        refresh_margin: Duration,
+        /// Lifetime assumed when the token response omits `expires_in`.
+        /// Defaults to 1 hour.
+        #[builder(default = Duration::from_hours(1))]
+        default_token_lifetime: Duration,
+    ) -> Result<Self, ConfigError> {
+        let cfg = Self {
+            refresh_margin,
+            default_token_lifetime,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.default_token_lifetime.is_zero() {
+            return Err(ConfigError::InvalidDuration {
+                field: "default_token_lifetime",
+                reason: "must be greater than zero",
+            });
+        }
+        if self.refresh_margin >= self.default_token_lifetime {
+            return Err(ConfigError::InvalidDuration {
+                field: "refresh_margin",
+                reason: "must be less than default_token_lifetime",
+            });
+        }
+        Ok(())
     }
 }
 
 /// Validates the lifetime/interval settings against each other.
 fn validate_durations(
-    session_lifetime: SessionLifetime,
-    token_refresh_margin: Duration,
-    default_token_lifetime: Duration,
+    max_lifetime: Duration,
+    upstream_tokens: Option<&UpstreamTokensConfig>,
     login_state_ttl: Duration,
 ) -> Result<(), ConfigError> {
     let zero = |field| ConfigError::InvalidDuration {
         field,
         reason: "must be greater than zero",
     };
-    if default_token_lifetime.is_zero() {
-        return Err(zero("default_token_lifetime"));
+    if max_lifetime.is_zero() {
+        return Err(zero("max_lifetime"));
     }
     if login_state_ttl.is_zero() {
         return Err(zero("login_state_ttl"));
     }
-    if session_lifetime == SessionLifetime::Bounded(Duration::ZERO) {
-        return Err(ConfigError::InvalidDuration {
-            field: "session_lifetime",
-            reason: "Bounded lifetime must be greater than zero (use \
-                     DelegatedToAuthorizationServer to delegate the cap)",
-        });
+    if let Some(upstream) = upstream_tokens {
+        upstream.validate()?;
     }
-    if token_refresh_margin >= default_token_lifetime {
-        return Err(ConfigError::InvalidDuration {
-            field: "token_refresh_margin",
-            reason: "must be less than default_token_lifetime",
-        });
+    Ok(())
+}
+
+fn validate_auth_requirements(requirements: Option<&AuthRequirements>) -> Result<(), ConfigError> {
+    if let Some(requirements) = requirements {
+        requirements
+            .validate()
+            .map_err(|source| ConfigError::InvalidAuthRequirements { source })?;
     }
     Ok(())
 }
@@ -200,6 +233,10 @@ pub struct LogoutConfig {
     /// the OP silently drops the redirect and strands the user on its logout
     /// page.
     pub post_logout_redirect_uri: Option<String>,
+    /// Whether to retain the raw ID token in [`SessionState::id_token`](crate::SessionState::id_token)
+    /// so logout can pass it as `id_token_hint` to `end_session_endpoint`.
+    /// Defaults to `false` to keep session cookies small (~1 KB saved).
+    pub retain_id_token: bool,
 }
 
 #[bon::bon]
@@ -221,6 +258,10 @@ impl LogoutConfig {
         /// supplied. Defaults to the reconstructed base URL.
         #[builder(into)]
         post_logout_redirect_uri: Option<String>,
+        /// Whether to retain the raw ID token in [`SessionState`](crate::SessionState)
+        /// for `id_token_hint` on logout. Defaults to `false`.
+        #[builder(default)]
+        retain_id_token: bool,
     ) -> Result<Self, ConfigError> {
         let path = RoutePath::validated(path, |path, reason| ConfigError::InvalidLogoutPath {
             path,
@@ -230,6 +271,7 @@ impl LogoutConfig {
             path,
             end_session_endpoint,
             post_logout_redirect_uri,
+            retain_id_token,
         })
     }
 }
@@ -237,11 +279,16 @@ impl LogoutConfig {
 /// Routes, scopes, and session policy for the login engine.
 ///
 /// Construct with [`builder`](Self::builder); `callback_path`, `scope`, and
-/// `session_lifetime` are required. Authorization server endpoints, client
+/// `max_lifetime` are required. Authorization server endpoints, client
 /// credentials, and the public redirect URI are configured on the
 /// [`AuthorizationCodeGrant`](crate::client::grant::authorization_code::AuthorizationCodeGrant)
 /// instead. Configure persistence on the session store and idle tracking with
 /// [`LivenessConfig`](crate::LivenessConfig).
+///
+/// By default the engine operates in **login-only mode**: no access or refresh
+/// tokens are retained and no token refreshes are performed. Attach
+/// [`upstream_tokens`](Self::upstream_tokens) when the service needs a live
+/// access token to call upstream APIs.
 ///
 /// # Example
 ///
@@ -250,12 +297,12 @@ impl LogoutConfig {
 /// ```
 /// use std::time::Duration;
 ///
-/// use huskarl_login::{LoginConfig, LogoutConfig, SessionLifetime};
+/// use huskarl_login::{LoginConfig, LogoutConfig};
 ///
 /// let config = LoginConfig::builder()
 ///     .callback_path("/callback")
 ///     .scope(vec!["openid".to_owned()])
-///     .session_lifetime(SessionLifetime::Bounded(Duration::from_secs(8 * 60 * 60)))
+///     .max_lifetime(Duration::from_secs(8 * 60 * 60))
 ///     .logout(LogoutConfig::builder().path("/logout").build()?)
 ///     .build()?;
 /// # Ok::<(), huskarl_login::ConfigError>(())
@@ -276,30 +323,27 @@ pub struct LoginConfig {
     pub callback_path: RoutePath,
     /// OAuth 2.0 scopes to request (e.g. `bon::vec!["openid"]`).
     pub scope: Vec<String>,
-    /// Which party bounds the session's absolute lifetime — see
-    /// [`SessionLifetime`]. Idle timeout is configured separately, on the
+    /// Absolute maximum session lifetime from login, regardless of activity.
+    /// Must be greater than zero. Frozen into each session at login
+    /// ([`SessionState::expire_at`](crate::SessionState::expire_at)); lowering
+    /// this value applies immediately to existing sessions while raising it
+    /// applies to new logins only. Idle timeout is configured separately on the
     /// liveness store.
-    pub session_lifetime: SessionLifetime,
-    mod error;
-mod route_path;
-
-pub use error::ConfigError;
-pub use route_path::{InvalidRoutePath, RoutePath};
-
-/// Which requests count as user activity. Only affects sessions with a
+    pub max_lifetime: Duration,
+    /// Baseline authentication assurance (`acr`) and freshness (`max_age`)
+    /// requirements enforced on callback and on every [`LoginEngine::load_session`](crate::engine::LoginEngine::load_session).
+    /// Stricter per-route requirements may also be passed to
+    /// [`LoginEngine::load_session_with`](crate::engine::LoginEngine::load_session_with)
+    /// and [`LoginEngine::redirect_to_login_with`](crate::engine::LoginEngine::redirect_to_login_with).
+    /// An empty baseline ACR set is rejected during configuration and engine construction.
+    pub auth_requirements: Option<AuthRequirements>,
+    /// Opt-in configuration for retaining and refreshing upstream OAuth 2.0
+    /// access tokens. When `None` (the default), the engine runs in login-only
+    /// mode and never stores or refreshes access/refresh tokens.
+    pub upstream_tokens: Option<UpstreamTokensConfig>,
+    /// Which requests count as user activity. Only affects sessions with a
     /// liveness store. Defaults to [`ActivityPolicy::FirstParty`].
     pub activity_policy: ActivityPolicy,
-    /// Maximum proactive refresh margin before token expiry. Defaults to 30
-    /// seconds. Each load independently samples a threshold between 75% and
-    /// 100% of this margin (22.5–30 seconds by default), reducing synchronized
-    /// refresh attempts. Expired tokens are always due; zero disables proactive
-    /// refresh. No delay is added to requests.
-    /// Without a refresh token, the access token remains usable until expiry,
-    /// subject to the session's lifetime and idle-timeout checks.
-    pub token_refresh_margin: Duration,
-    /// Lifetime assumed when the token response omits `expires_in`. Defaults
-    /// to 1 hour.
-    pub default_token_lifetime: Duration,
     /// Lifetime (and `Max-Age`) of the per-flow login-state cookie; the user
     /// has this long to complete authentication. Defaults to 10 minutes.
     pub login_state_ttl: Duration,
@@ -349,12 +393,12 @@ impl LoginConfig {
             }
         }
         validate_durations(
-            self.session_lifetime,
-            self.token_refresh_margin,
-            self.default_token_lifetime,
+            self.max_lifetime,
+            self.upstream_tokens.as_ref(),
             self.login_state_ttl,
         )?;
         validate_post_logout_redirect_uri(self.logout.as_ref())?;
+        validate_auth_requirements(self.auth_requirements.as_ref())?;
 
         if let Some(prefix) = &self.strip_prefix {
             if prefix.strip_from(self.callback_path.as_str()).is_none() {
@@ -394,7 +438,7 @@ impl LoginConfig {
         Ok(())
     }
 
-    /// Builds a [`LoginConfig`], validating paths.
+    /// Builds a [`LoginConfig`], validating paths, durations, and authentication requirements.
     ///
     /// The client-facing origin (scheme + host) is **not** configured here: it
     /// is reconstructed from the grant's `redirect_uri` when the
@@ -404,7 +448,8 @@ impl LoginConfig {
     /// # Errors
     ///
     /// Returns [`ConfigError`] if any path is malformed, the durations are
-    /// invalid, or the cookie `Path` derived from `base_path` and
+    /// invalid, the baseline authentication requirements are unsatisfiable,
+    /// or the cookie `Path` derived from `base_path` and
     /// `callback_path` is not cookie-safe.
     #[builder]
     pub fn new(
@@ -414,29 +459,19 @@ impl LoginConfig {
         /// OAuth 2.0 scopes to request (e.g. `bon::vec!["openid"]`, which
         /// converts each element via `Into<String>`).
         scope: Vec<String>,
-        /// Which party bounds the session's absolute lifetime; see
-        /// [`SessionLifetime`] for what each choice implies. Required — there
-        /// is no default.
-        session_lifetime: SessionLifetime,
-        mod error;
-mod route_path;
-
-pub use error::ConfigError;
-pub use route_path::{InvalidRoutePath, RoutePath};
-
-/// Which requests count as user activity. Defaults to
+        /// Absolute maximum session lifetime from login. Must be greater than
+        /// zero; required — there is no default.
+        max_lifetime: Duration,
+        /// Baseline authentication assurance (`acr`) and freshness (`max_age`)
+        /// requirements enforced on callback and on every session load.
+        auth_requirements: Option<AuthRequirements>,
+        /// Opt-in configuration for retaining and refreshing upstream OAuth 2.0
+        /// access tokens. Omit for login-only sessions.
+        upstream_tokens: Option<UpstreamTokensConfig>,
+        /// Which requests count as user activity. Defaults to
         /// [`ActivityPolicy::FirstParty`].
         #[builder(default)]
         activity_policy: ActivityPolicy,
-        /// Maximum proactive refresh margin before token expiry. Defaults to
-        /// 30 seconds. Each load uses 75–100% of this margin, independently
-        /// jittered. Zero disables proactive refresh; expired tokens remain due.
-        #[builder(default = Duration::from_secs(30))]
-        token_refresh_margin: Duration,
-        /// Lifetime assumed when the token response omits `expires_in`.
-        /// Defaults to 1 hour.
-        #[builder(default = Duration::from_hours(1))]
-        default_token_lifetime: Duration,
         /// Lifetime of the per-flow login-state cookie. Defaults to 10 minutes.
         #[builder(default = Duration::from_mins(10))]
         login_state_ttl: Duration,
@@ -524,12 +559,8 @@ pub use route_path::{InvalidRoutePath, RoutePath};
                 reason: e.reason,
             }
         })?;
-        validate_durations(
-            session_lifetime,
-            token_refresh_margin,
-            default_token_lifetime,
-            login_state_ttl,
-        )?;
+        validate_durations(max_lifetime, upstream_tokens.as_ref(), login_state_ttl)?;
+        validate_auth_requirements(auth_requirements.as_ref())?;
 
         // The `base_path` prefix joined to `callback_path` (minus any
         // `strip_prefix`). Both are already validated `RoutePath`s, but the
@@ -547,10 +578,10 @@ pub use route_path::{InvalidRoutePath, RoutePath};
             url_mapping,
             callback_path,
             scope,
-            session_lifetime,
+            max_lifetime,
+            auth_requirements,
+            upstream_tokens,
             activity_policy,
-            token_refresh_margin,
-            default_token_lifetime,
             login_state_ttl,
             base_path,
             strip_prefix,

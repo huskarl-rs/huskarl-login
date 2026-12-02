@@ -1,6 +1,27 @@
 use super::*;
 
 #[tokio::test]
+async fn engine_revalidates_mutated_baseline_requirements() {
+    let mut config = default_config();
+    config.auth_requirements = Some(
+        crate::AuthRequirements::builder()
+            .acr_values(vec![])
+            .build(),
+    );
+    let result = LoginEngine::builder()
+        .config(config)
+        .grant(test_grant(FailingHttp::new(false).0).await)
+        .session_store(MockSessionStore::empty())
+        .build();
+    assert!(matches!(
+        result,
+        Err(crate::ConfigError::InvalidAuthRequirements {
+            source: crate::AuthRequirementsError::EmptyAcrValues,
+        })
+    ));
+}
+
+#[tokio::test]
 async fn engine_reconstructs_base_url_from_grant_redirect_uri() {
     // The origin is not configured on LoginConfig; the engine takes it from the
     // grant's redirect_uri (https://app.example.com). Reconstructing the
@@ -18,7 +39,10 @@ async fn engine_stamps_store_secure_from_https_base_url() {
     // default_config uses an https base_url, so the engine must stamp the
     // store with the secure policy at construction.
     let e = engine(MockSessionStore::empty()).await;
-    assert_eq!(e.session_store.applied_policy(), Some((true, None)));
+    assert_eq!(
+        e.session_store.applied_policy(),
+        Some((true, Duration::from_hours(24)))
+    );
 }
 
 #[tokio::test]
@@ -42,23 +66,26 @@ async fn engine_stamps_store_insecure_from_http_redirect_uri() {
         .sealer(test_sealer().await)
         .build()
         .unwrap();
-    assert_eq!(e.session_store.applied_policy(), Some((false, None)));
+    assert_eq!(
+        e.session_store.applied_policy(),
+        Some((false, Duration::from_hours(24)))
+    );
 }
 
 #[tokio::test]
-async fn engine_stamps_store_with_bounded_session_lifetime() {
-    // A Bounded lifetime reaches the driver so cookie Max-Age (and any
+async fn engine_stamps_store_with_max_lifetime() {
+    // The absolute lifetime reaches the driver so cookie Max-Age (and any
     // store-side deadlines) can be clamped to the session cap.
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::Bounded(Duration::from_hours(8)))
+        .max_lifetime(Duration::from_hours(8))
         .build()
         .unwrap();
     let e = engine_with_config(MockSessionStore::empty(), config).await;
     assert_eq!(
         e.session_store.applied_policy(),
-        Some((true, Some(Duration::from_hours(8))))
+        Some((true, Duration::from_hours(8)))
     );
 }
 
@@ -67,7 +94,7 @@ async fn engine_recomputes_browser_paths_after_config_mutation() {
     let mut config = LoginConfig::builder()
         .callback_path("/app/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .logout(LogoutConfig::builder().path("/app/logout").build().unwrap())
         .build()
         .unwrap();
@@ -237,7 +264,7 @@ async fn engine_rejects_callback_and_mapping_disagreement() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .url_mapping(
             crate::core::url_mapping::PublicUrlMapping::new("https://other.example", "/").unwrap(),
         )
@@ -265,7 +292,7 @@ async fn engine_mapping_derives_callback_and_resolves_public_overrides_once() {
     let config = LoginConfig::builder()
         .callback_path(callback.as_str())
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .url_mapping(mapping)
         .build()
         .unwrap();
@@ -318,7 +345,7 @@ async fn engine_mapping_preserves_exact_prefix_callback_and_cookie_paths() {
         let config = LoginConfig::builder()
             .callback_path(callback.as_str())
             .scope(vec![])
-            .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+            .max_lifetime(Duration::from_hours(24))
             .logout(
                 crate::LogoutConfig::builder()
                     .path(callback.as_str())

@@ -9,7 +9,7 @@ use huskarl_crypto_native::aead::AesGcmKey;
 
 pub(crate) use crate::testing::InMemoryExternalSessionStore as RevocableExternalStore;
 use crate::{
-    SessionPolicy,
+    SessionPolicy, Timestamp,
     core::{
         Error,
         crypto::seal::AeadV1Sealer,
@@ -19,10 +19,15 @@ use crate::{
     },
 };
 
+/// A token receipt pinned to a test's explicit wall timestamp.
+pub(crate) fn token_receipt(at: Timestamp) -> crate::client::grant::core::TokenReceipt {
+    crate::client::grant::core::TokenReceipt::capture(&crate::core::time::ManualTime::new(at))
+}
+
 /// A successful rotation response with a controlled token and issuance time.
 pub(crate) fn rotating_token_response(
     token: &str,
-    issued_at: std::time::SystemTime,
+    issued_at: Timestamp,
 ) -> crate::client::grant::core::TokenResponse {
     use crate::core::secrets::SecretString;
 
@@ -31,7 +36,7 @@ pub(crate) fn rotating_token_response(
         .refresh_token(SecretString::new(token))
         .token_type("Bearer")
         .build()
-        .into_token_response(None, issued_at)
+        .into_token_response_with_receipt(None, crate::test_support::token_receipt(issued_at))
         .unwrap()
 }
 
@@ -121,10 +126,10 @@ pub(crate) fn request_cookies(set_cookies: &[HeaderValue]) -> HeaderMap {
 }
 
 /// Engine session policy with the common secure, root-scoped test defaults.
-pub(crate) fn test_session_policy(max_lifetime: Option<std::time::Duration>) -> SessionPolicy {
+pub(crate) fn test_session_policy(max_lifetime: std::time::Duration) -> SessionPolicy {
     SessionPolicy::builder()
         .secure(true)
-        .maybe_max_lifetime(max_lifetime)
+        .max_lifetime(max_lifetime)
         .browser_callback_path(crate::RoutePath::root())
         .build()
 }

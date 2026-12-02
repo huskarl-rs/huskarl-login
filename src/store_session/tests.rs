@@ -1,5 +1,7 @@
 use super::*;
 use crate::{
+    LivenessVerdict, SessionDriver, SessionPolicy,
+    client::grant::core::TokenResponse,
     cookie::encode_kid,
     core::{crypto::seal::AeadV1Sealer, platform::MaybeSendBoxFuture},
     session_state::{Session, SessionState},
@@ -12,6 +14,36 @@ use crate::{
 #[derive(Clone)]
 struct MinimalSession {
     persisted: PersistedSessionState,
+}
+
+impl MinimalSession {
+    fn token_expiry(&self) -> Timestamp {
+        self.state()
+            .upstream_tokens
+            .as_ref()
+            .expect("upstream_tokens")
+            .token_expiry
+    }
+
+    fn refresh_token(&self) -> Option<&crate::client::token::RefreshToken> {
+        self.state()
+            .upstream_tokens
+            .as_ref()
+            .and_then(|t| t.refresh_token.as_ref())
+    }
+
+    fn set_refresh_revision(&mut self, rev: u64) {
+        self.persisted
+            .state
+            .upstream_tokens
+            .as_mut()
+            .expect("upstream_tokens")
+            .refresh_revision = rev;
+    }
+
+    fn apply_refresh(&mut self, response: &TokenResponse, lifetime: Duration) {
+        self.persisted.state.apply_refresh(response, lifetime);
+    }
 }
 
 impl Session for MinimalSession {
@@ -49,7 +81,7 @@ impl ExternalSessionStore for MinimalExternalStore {
     type SessionType = MinimalSession;
     type Version = i32;
 
-    async fn insert(&self, _: &MinimalSession, _: SystemTime) -> Result<(), SessionError> {
+    async fn insert(&self, _: &MinimalSession, _: Timestamp) -> Result<(), SessionError> {
         Ok(())
     }
 
@@ -61,7 +93,7 @@ impl ExternalSessionStore for MinimalExternalStore {
         &self,
         _: &MinimalSession,
         _: i32,
-        _: SystemTime,
+        _: Timestamp,
     ) -> Result<SaveOutcome, SessionError> {
         Ok(SaveOutcome::Committed)
     }
@@ -72,13 +104,19 @@ impl ExternalSessionStore for MinimalExternalStore {
 }
 
 fn test_session() -> MinimalSession {
-    let now = std::time::SystemTime::now();
+    let now = Timestamp::now();
     MinimalSession {
         persisted: PersistedSessionState {
             session_key: Uuid::now_v7(),
             state: SessionState::builder()
-                .token_expiry(now + std::time::Duration::from_hours(1))
+                .upstream_tokens(
+                    crate::UpstreamTokens::builder()
+                        .access_token(crate::core::secrets::SecretString::new("test-access"))
+                        .token_expiry(now + std::time::Duration::from_hours(1))
+                        .build(),
+                )
                 .created_at(now)
+                .expire_at(now + std::time::Duration::from_hours(24 * 365))
                 .build(),
         },
     }
@@ -117,16 +155,16 @@ impl SessionEnricher<PersistedSessionState, MinimalSession> for MinimalEnricher 
     }
 }
 
-struct DelayedEnricher(Duration);
+struct AdvancingEnricher(crate::core::time::ManualTime, Duration);
 
-impl SessionEnricher<PersistedSessionState, MinimalSession> for DelayedEnricher {
+impl SessionEnricher<PersistedSessionState, MinimalSession> for AdvancingEnricher {
     fn build_session<'a>(
         &'a self,
         seed: PersistedSessionState,
         _completed: &'a crate::CompletedLogin,
     ) -> MaybeSendBoxFuture<'a, Result<MinimalSession, SessionError>> {
         Box::pin(async move {
-            tokio::time::sleep(self.0).await;
+            self.0.advance(self.1).unwrap();
             Ok(MinimalSession { persisted: seed })
         })
     }
@@ -162,6 +200,7 @@ async fn store_backed_policy_requires_callback_visibility_for_supersession() {
         .apply_session_policy(
             &SessionPolicy::builder()
                 .secure(true)
+                .max_lifetime(Duration::from_hours(8))
                 .browser_callback_path("/oauth/callback".parse().unwrap())
                 .build(),
         )
@@ -178,22 +217,27 @@ async fn store_backed_policy_requires_callback_visibility_for_supersession() {
 
 #[tokio::test]
 async fn creation_rejects_a_session_that_expires_during_enrichment() {
+    let time = crate::core::time::ManualTime::new(Timestamp::from_second(1_700_000_000).unwrap());
     let external = RevocableExternalStore::<MinimalSession>::default();
     let mut store = StoreBackedSessionStore::builder()
         .external(external.clone())
         .sealer(test_sealer().await)
         .cookie_name("session".parse().unwrap())
         .cookie_path("/".parse().unwrap())
-        .build_with_enricher(DelayedEnricher(Duration::from_millis(20)));
+        .build_with_enricher(AdvancingEnricher(time.clone(), Duration::from_millis(20)));
     store
-        .apply_session_policy(&test_session_policy(Some(Duration::from_millis(1))))
+        .apply_session_policy(
+            &SessionPolicy::builder()
+                .secure(true)
+                .max_lifetime(Duration::from_millis(1))
+                .clock(Arc::new(time))
+                .browser_callback_path(crate::RoutePath::root())
+                .build(),
+        )
         .unwrap();
 
     let result = store
-        .create_session(
-            &completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("a@example.com"))
         .await;
     let Err(error) = result else {
         panic!("an expired session must not be inserted");
@@ -205,7 +249,7 @@ async fn creation_rejects_a_session_that_expires_during_enrichment() {
 }
 
 /// `last_active` and the touch deadline, as [`FakeLiveness`] records them.
-type FakeEntries = std::collections::HashMap<Uuid, (SystemTime, Option<SystemTime>)>;
+type FakeEntries = std::collections::HashMap<Uuid, (Timestamp, Timestamp)>;
 
 /// In-memory [`LivenessStore`] that records every write — `last_active`
 /// and the touch deadline — shareable for inspection.
@@ -215,14 +259,14 @@ struct FakeLiveness {
 }
 
 impl FakeLiveness {
-    fn set(&self, key: Uuid, at: SystemTime) {
-        self.entries.lock().unwrap().insert(key, (at, None));
+    fn set(&self, key: Uuid, at: Timestamp, deadline: Timestamp) {
+        self.entries.lock().unwrap().insert(key, (at, deadline));
     }
-    fn get(&self, key: Uuid) -> Option<SystemTime> {
+    fn get(&self, key: Uuid) -> Option<Timestamp> {
         self.entries.lock().unwrap().get(&key).map(|(at, _)| *at)
     }
-    fn deadline(&self, key: Uuid) -> Option<SystemTime> {
-        self.entries.lock().unwrap().get(&key).and_then(|(_, d)| *d)
+    fn deadline(&self, key: Uuid) -> Option<Timestamp> {
+        self.entries.lock().unwrap().get(&key).map(|(_, d)| *d)
     }
 }
 
@@ -230,15 +274,15 @@ impl LivenessStore for FakeLiveness {
     fn last_active(
         &self,
         key: Uuid,
-    ) -> MaybeSendBoxFuture<'_, Result<Option<SystemTime>, SessionError>> {
+    ) -> MaybeSendBoxFuture<'_, Result<Option<Timestamp>, SessionError>> {
         let v = self.get(key);
         Box::pin(async move { Ok(v) })
     }
     fn touch(
         &self,
         key: Uuid,
-        now: SystemTime,
-        deadline: Option<SystemTime>,
+        now: Timestamp,
+        deadline: Timestamp,
     ) -> MaybeSendBoxFuture<'_, Result<(), SessionError>> {
         self.entries.lock().unwrap().insert(key, (now, deadline));
         Box::pin(async move { Ok(()) })
@@ -274,7 +318,7 @@ async fn without_liveness_is_untracked() {
         .build();
 
     let verdict = store
-        .check_liveness(&session, SystemTime::now(), true, None)
+        .check_liveness(&session, Timestamp::now(), true, session.expire_at())
         .await
         .unwrap();
     assert_eq!(verdict, LivenessVerdict::Untracked);
@@ -289,10 +333,10 @@ async fn liveness_active_and_records_activity_on_check() {
 
     // No entry yet → fail-open Active, and check_liveness records activity
     // (the store throttles; this raw fake writes every time).
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     assert_eq!(
         store
-            .check_liveness(&session, now, true, None)
+            .check_liveness(&session, now, true, session.expire_at())
             .await
             .unwrap(),
         LivenessVerdict::Active
@@ -315,7 +359,7 @@ async fn liveness_does_not_record_when_not_activity() {
     // enforced), but last_active is not advanced.
     assert_eq!(
         store
-            .check_liveness(&session, SystemTime::now(), false, None)
+            .check_liveness(&session, Timestamp::now(), false, session.expire_at())
             .await
             .unwrap(),
         LivenessVerdict::Active
@@ -337,12 +381,12 @@ async fn liveness_idle_past_timeout_expires_and_does_not_record() {
         .unwrap();
     let store = liveness_store(session.clone(), liveness.clone(), config).await;
 
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let stale = now - Duration::from_secs(120);
-    liveness.set(key, stale);
+    liveness.set(key, stale, session.expire_at());
     assert_eq!(
         store
-            .check_liveness(&session, now, true, None)
+            .check_liveness(&session, now, true, session.expire_at())
             .await
             .unwrap(),
         LivenessVerdict::Expired
@@ -361,7 +405,7 @@ impl LivenessStore for FailingLiveness {
     fn last_active(
         &self,
         _key: Uuid,
-    ) -> MaybeSendBoxFuture<'_, Result<Option<SystemTime>, SessionError>> {
+    ) -> MaybeSendBoxFuture<'_, Result<Option<Timestamp>, SessionError>> {
         Box::pin(async {
             Err(SessionError::new(
                 SessionErrorKind::Unavailable,
@@ -372,8 +416,8 @@ impl LivenessStore for FailingLiveness {
     fn touch(
         &self,
         _key: Uuid,
-        _now: SystemTime,
-        _expire_at: Option<SystemTime>,
+        _now: Timestamp,
+        _expire_at: Timestamp,
     ) -> MaybeSendBoxFuture<'_, Result<(), SessionError>> {
         Box::pin(async {
             Err(SessionError::new(
@@ -415,7 +459,7 @@ async fn liveness_read_failure_fails_open() {
     // check_liveness still returns Ok.
     assert_eq!(
         store
-            .check_liveness(&session, SystemTime::now(), true, None)
+            .check_liveness(&session, Timestamp::now(), true, session.expire_at())
             .await
             .unwrap(),
         LivenessVerdict::Active
@@ -429,7 +473,7 @@ async fn liveness_cleared_on_revocation() {
     let liveness = FakeLiveness::default();
     let store = liveness_store(session.clone(), liveness.clone(), LivenessConfig::default()).await;
 
-    liveness.set(key, SystemTime::now());
+    liveness.set(key, Timestamp::now(), session.expire_at());
     store.revoke(&session).await.unwrap();
     assert!(
         liveness.get(key).is_none(),
@@ -438,24 +482,71 @@ async fn liveness_cleared_on_revocation() {
 }
 
 #[tokio::test]
-async fn liveness_touch_deadline_is_activity_horizon_when_delegated() {
-    let session = test_session(); // no expire_at → delegated lifetime
-    let key = session.persisted.session_key;
+async fn login_only_record_and_liveness_deadlines_use_full_max_lifetime_not_idle_timeout() {
+    // Regression test: an 8h login-only session with a 15m idle timeout must
+    // retain its backing record for the full 8h max_lifetime (not 15m), since
+    // active login-only sessions renew liveness without rewriting the record.
+    let cap = Duration::from_hours(8);
     let liveness = FakeLiveness::default();
-    let config = LivenessConfig::default();
-    let idle = config.idle_timeout;
-    let store = liveness_store(session.clone(), liveness.clone(), config).await;
-
-    let now = SystemTime::now();
+    let config = LivenessConfig::builder()
+        .idle_timeout(Duration::from_mins(15))
+        .build()
+        .unwrap();
+    let mut store = StoreBackedSessionStore::builder()
+        .external(VersioningStore::with(test_session()))
+        .sealer(test_sealer().await)
+        .cookie_name("session".parse().unwrap())
+        .cookie_path("/".parse().unwrap())
+        .build()
+        .with_liveness(liveness.clone(), config);
     store
-        .check_liveness(&session, now, true, None)
-        .await
+        .apply_session_policy(&test_session_policy(cap))
         .unwrap();
 
+    let (session, _cookies) = store
+        .create_session(&completed_with_email("a@example.com"))
+        .await
+        .unwrap();
+    let expected = session.created_at() + cap;
+    assert_eq!(store.external.last_deadline(), expected);
     assert_eq!(
-        liveness.deadline(key),
-        Some(session.token_expiry() + idle),
-        "entry TTL anchors at token_expiry so it cannot expire before the record"
+        liveness.deadline(session.persisted.session_key),
+        Some(expected)
+    );
+
+    // Simulate continuous activity past the 15-minute idle timeout (at 10m and
+    // 20m): the external-store record deadline remains well past t = 20m and
+    // liveness stays Active, without rewriting the backing record.
+    let t0 = session.created_at();
+    let t10 = t0 + Duration::from_mins(10);
+    let t20 = t0 + Duration::from_mins(20);
+    assert_eq!(
+        store
+            .check_liveness(&session, t10, true, expected)
+            .await
+            .unwrap(),
+        LivenessVerdict::Active
+    );
+    assert_eq!(
+        store
+            .check_liveness(&session, t20, true, expected)
+            .await
+            .unwrap(),
+        LivenessVerdict::Active
+    );
+    assert!(store.external.last_deadline() > t20);
+    assert_eq!(
+        liveness.deadline(session.persisted.session_key),
+        Some(expected)
+    );
+    // Going idle for more than 15 minutes after t20 expires via liveness.
+    let t36 = t20 + Duration::from_mins(16);
+    assert_eq!(
+        store
+            .check_liveness(&session, t36, true, expected)
+            .await
+            .unwrap(),
+        LivenessVerdict::Expired
     );
 }
 
@@ -466,10 +557,10 @@ async fn liveness_touch_deadline_tightened_by_engine_deadline() {
     let liveness = FakeLiveness::default();
     let store = liveness_store(session.clone(), liveness.clone(), LivenessConfig::default()).await;
 
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let engine_deadline = now + Duration::from_mins(1); // sooner than the horizon
     store
-        .check_liveness(&session, now, true, Some(engine_deadline))
+        .check_liveness(&session, now, true, engine_deadline)
         .await
         .unwrap();
 
@@ -484,7 +575,7 @@ async fn liveness_touch_deadline_tightened_by_engine_deadline() {
 /// intends.
 struct VersioningStore {
     stored: std::sync::Mutex<Option<(MinimalSession, i32)>>,
-    deadlines: std::sync::Mutex<Vec<SystemTime>>,
+    deadlines: std::sync::Mutex<Vec<Timestamp>>,
     /// When `true`, every `compare_and_swap` reports a conflict.
     always_conflict: bool,
     /// Commit once, then report an error instead of acknowledging it.
@@ -513,7 +604,7 @@ impl VersioningStore {
         self.stored.lock().unwrap().as_ref().unwrap().1
     }
 
-    fn last_deadline(&self) -> SystemTime {
+    fn last_deadline(&self) -> Timestamp {
         *self.deadlines.lock().unwrap().last().unwrap()
     }
 }
@@ -523,7 +614,7 @@ impl ExternalSessionStore for VersioningStore {
     type SessionType = MinimalSession;
     type Version = i32;
 
-    async fn insert(&self, s: &MinimalSession, deadline: SystemTime) -> Result<(), SessionError> {
+    async fn insert(&self, s: &MinimalSession, deadline: Timestamp) -> Result<(), SessionError> {
         *self.stored.lock().unwrap() = Some((s.clone(), 0));
         self.deadlines.lock().unwrap().push(deadline);
         Ok(())
@@ -535,7 +626,7 @@ impl ExternalSessionStore for VersioningStore {
         &self,
         s: &MinimalSession,
         expected: i32,
-        deadline: SystemTime,
+        deadline: Timestamp,
     ) -> Result<SaveOutcome, SessionError> {
         if self.always_conflict {
             return Ok(SaveOutcome::Conflict);
@@ -593,10 +684,7 @@ async fn create_initializes_liveness_with_the_record_deadline() {
         .with_liveness(liveness.clone(), LivenessConfig::default());
 
     let (session, _cookies) = store
-        .create_session(
-            &completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("a@example.com"))
         .await
         .unwrap();
     let key = session.persisted().session_key;
@@ -619,10 +707,7 @@ async fn failed_initial_liveness_touch_does_not_fail_login() {
         .with_liveness(FailingLiveness, LivenessConfig::default());
 
     let result = store
-        .create_session(
-            &completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("a@example.com"))
         .await;
 
     assert!(result.is_ok(), "liveness initialization must fail open");
@@ -634,19 +719,16 @@ async fn create_freezes_expire_at_from_stamped_policy() {
     let cap = Duration::from_hours(8);
     let mut store = store_over(VersioningStore::with(test_session())).await;
     store
-        .apply_session_policy(&test_session_policy(Some(cap)))
+        .apply_session_policy(&test_session_policy(cap))
         .unwrap();
 
     // The deadline is frozen into the record at login (created_at + cap),
     // giving external stores the retention deadline for every write.
     let (session, _cookies) = store
-        .create_session(
-            &completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("a@example.com"))
         .await
         .unwrap();
-    assert_eq!(session.expire_at(), Some(session.created_at() + cap));
+    assert_eq!(session.expire_at(), session.created_at() + cap);
 
     // The frozen deadline is preserved through later writes.
     let updated = store
@@ -658,21 +740,27 @@ async fn create_freezes_expire_at_from_stamped_policy() {
 
 #[tokio::test]
 async fn every_external_write_receives_the_driver_derived_absolute_deadline() {
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let created_at = now - Duration::from_hours(2);
     let session = MinimalSession {
         persisted: PersistedSessionState {
             session_key: Uuid::now_v7(),
             state: SessionState::builder()
-                .token_expiry(now + Duration::from_hours(1))
+                .upstream_tokens(
+                    crate::UpstreamTokens::builder()
+                        .access_token(crate::core::secrets::SecretString::new("test-access"))
+                        .token_expiry(now + Duration::from_hours(1))
+                        .build(),
+                )
                 .created_at(created_at)
+                .expire_at(created_at + Duration::from_hours(24))
                 .build(),
         },
     };
     let mut store = store_over(VersioningStore::with(session.clone())).await;
     let cap = Duration::from_hours(8);
     store
-        .apply_session_policy(&test_session_policy(Some(cap)))
+        .apply_session_policy(&test_session_policy(cap))
         .unwrap();
 
     store.save_session(&session).await.unwrap();
@@ -697,7 +785,7 @@ async fn whole_session_save_rejects_stale_refresh_revision() {
     let stale = test_session();
     let mut refreshed = stale.clone();
     let store = store_over(VersioningStore::with(stale.clone())).await;
-    let response = crate::test_support::rotating_token_response("new-token", SystemTime::now());
+    let response = crate::test_support::rotating_token_response("new-token", Timestamp::now());
     store
         .apply_refresh_and_save(
             &mut refreshed,
@@ -718,7 +806,7 @@ async fn whole_session_save_rejects_stale_refresh_revision() {
         .unwrap()
         .unwrap();
     assert_eq!(version, 1);
-    assert_eq!(stored.state().refresh_revision, 1);
+    assert_eq!(stored.state().refresh_revision(), 1);
     assert_eq!(stored.refresh_token(), response.refresh_token());
     assert_eq!(stored.token_expiry(), refreshed.token_expiry());
 }
@@ -730,7 +818,7 @@ async fn pending_whole_save_rejects_uncommitted_refresh() {
     // the old revision before A commits.
     use crate::test_support::rotating_token_response;
 
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let lifetime = Duration::from_hours(1);
     let headers = http::HeaderMap::new();
     let mut a = test_session();
@@ -744,7 +832,7 @@ async fn pending_whole_save_rejects_uncommitted_refresh() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), SessionErrorKind::Conflict);
-    assert_eq!(b.state().refresh_revision, 0);
+    assert_eq!(b.state().refresh_revision(), 0);
     assert_eq!(b.refresh_token(), second.refresh_token());
 
     store.external.always_conflict = false;
@@ -757,7 +845,7 @@ async fn pending_whole_save_rejects_uncommitted_refresh() {
         .unwrap()
         .unwrap();
     assert_eq!(version, 0);
-    assert_eq!(stored.state().refresh_revision, 0);
+    assert_eq!(stored.state().refresh_revision(), 0);
     assert_eq!(stored.refresh_token(), a.refresh_token());
 
     store
@@ -769,7 +857,7 @@ async fn pending_whole_save_rejects_uncommitted_refresh() {
         .apply_refresh_and_save(&mut b, &second, 0, lifetime, &headers)
         .await
         .unwrap();
-    assert_eq!(b.state().refresh_revision, 1);
+    assert_eq!(b.state().refresh_revision(), 1);
     assert_eq!(b.refresh_token(), first.refresh_token());
     assert_eq!(b.token_expiry(), a.token_expiry());
     assert_eq!(store.external.stored_version(), 1);
@@ -780,7 +868,7 @@ async fn whole_session_save_rechecks_revision_after_cas_conflict() {
     let snapshot = test_session();
     let mut external = VersioningStore::with(snapshot.clone());
     *external.inject_once.get_mut().unwrap() = Some(|s| {
-        s.persisted.state.refresh_revision = 1;
+        s.set_refresh_revision(1);
         s.persisted.state.sid = Some("concurrent-refresh".to_owned());
     });
     let store = store_over(external).await;
@@ -793,7 +881,7 @@ async fn whole_session_save_rechecks_revision_after_cas_conflict() {
         .unwrap()
         .unwrap();
     assert_eq!(version, 1);
-    assert_eq!(stored.state().refresh_revision, 1);
+    assert_eq!(stored.state().refresh_revision(), 1);
     assert_eq!(stored.sid(), Some("concurrent-refresh"));
 }
 
@@ -804,7 +892,7 @@ async fn whole_session_save_rechecks_revision_after_cas_conflict() {
 async fn pending_whole_save_checks_token_and_expiry(#[case] rotates: bool) {
     use crate::test_support::rotating_token_response;
 
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let lifetime = Duration::from_hours(1);
     let initial = rotating_token_response("initial", now);
     let mut pending = test_session();
@@ -855,7 +943,7 @@ async fn pending_whole_save_checks_token_and_expiry(#[case] rotates: bool) {
         )
         .await
         .unwrap();
-    assert_eq!(pending.state().refresh_revision, 1);
+    assert_eq!(pending.state().refresh_revision(), 1);
     assert_eq!(
         store.save_session(&pending).await.unwrap(),
         [] as [http::HeaderValue; 0]
@@ -869,14 +957,15 @@ async fn pending_whole_save_checks_token_and_expiry(#[case] rotates: bool) {
 #[tokio::test]
 async fn whole_session_save_accepts_serialized_expiry_precision(#[case] stored_roundtripped: bool) {
     let mut precise = test_session();
-    let seconds = precise
-        .token_expiry()
-        .duration_since(SystemTime::UNIX_EPOCH)
+    let seconds = precise.token_expiry().as_second();
+    precise
+        .persisted
+        .state
+        .upstream_tokens
+        .as_mut()
         .unwrap()
-        .as_secs();
-    precise.persisted.state.token_expiry =
-        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(123);
-    precise.persisted.state.refresh_revision = 1;
+        .token_expiry = Timestamp::from_second(seconds).unwrap() + Duration::from_millis(123);
+    precise.set_refresh_revision(1);
     let mut roundtripped = precise.clone();
     roundtripped.persisted.state =
         serde_json::from_slice(&serde_json::to_vec(precise.state()).unwrap()).unwrap();
@@ -904,7 +993,13 @@ async fn whole_session_save_rechecks_refresh_fields_after_cas_conflict() {
     let snapshot = test_session();
     let mut external = VersioningStore::with(snapshot.clone());
     *external.inject_once.get_mut().unwrap() = Some(|session| {
-        session.persisted.state.token_expiry += Duration::from_hours(1);
+        session
+            .persisted
+            .state
+            .upstream_tokens
+            .as_mut()
+            .unwrap()
+            .token_expiry += Duration::from_hours(1);
     });
     let store = store_over(external).await;
     assert_eq!(
@@ -927,7 +1022,7 @@ async fn whole_session_save_rechecks_refresh_fields_after_cas_conflict() {
 #[tokio::test]
 async fn whole_session_save_retries_unrelated_cas_conflict() {
     let mut snapshot = test_session();
-    snapshot.persisted.state.refresh_revision = 4;
+    snapshot.set_refresh_revision(4);
     let mut external = VersioningStore::with(snapshot.clone());
     *external.inject_once.get_mut().unwrap() = Some(|s| {
         s.persisted.state.sid = Some("concurrent-app-update".to_owned());
@@ -945,7 +1040,7 @@ async fn whole_session_save_retries_unrelated_cas_conflict() {
         .unwrap()
         .unwrap();
     assert_eq!(version, 2);
-    assert_eq!(stored.state().refresh_revision, 4);
+    assert_eq!(stored.state().refresh_revision(), 4);
     // Whole-session saves still replace application fields within the
     // same refresh generation; use update for merge-safe mutations.
     assert_eq!(stored.sid(), Some("whole-session-write"));
@@ -965,22 +1060,21 @@ async fn whole_session_save_bounds_cas_retries() {
 }
 
 #[tokio::test]
-async fn create_under_delegated_lifetime_has_no_expire_at() {
+async fn login_only_creation_omits_tokens_and_freezes_absolute_deadline() {
+    let cap = Duration::from_hours(8);
     let mut store = store_over(VersioningStore::with(test_session())).await;
     store
-        .apply_session_policy(&test_session_policy(None))
+        .apply_session_policy(&test_session_policy(cap))
         .unwrap();
 
-    // Delegated lifetime: the AS bounds the session, so there is no
-    // deadline to freeze — and no record TTL for the backend to apply.
     let (session, _cookies) = store
-        .create_session(
-            &completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("a@example.com"))
         .await
         .unwrap();
-    assert_eq!(session.expire_at(), None);
+    assert!(session.upstream_tokens().is_none());
+    assert!(session.id_token().is_none());
+    assert_eq!(session.expire_at(), session.created_at() + cap);
+    assert_eq!(store.external.last_deadline(), session.expire_at());
 }
 
 // ── Superseded-record cleanup on re-login ────────────────────────────
@@ -994,7 +1088,7 @@ async fn create_deletes_superseded_record_and_liveness_entry() {
     let external = MapStore::default();
     external.seed(&old);
     let liveness = FakeLiveness::default();
-    liveness.set(old_key, SystemTime::now());
+    liveness.set(old_key, Timestamp::now(), old.expire_at());
 
     let store = StoreBackedSessionStore::builder()
         .external(external.clone())
@@ -1006,13 +1100,14 @@ async fn create_deletes_superseded_record_and_liveness_entry() {
 
     // A re-login: the request still carries a valid pointer cookie for
     // the old session.
-    let req = request_cookies(&store.pointer_cookie_headers(old_key).await.unwrap());
+    let req = request_cookies(
+        &store
+            .pointer_cookie_headers(old_key, old.expire_at())
+            .await
+            .unwrap(),
+    );
     let (new_session, _cookies) = store
-        .create(
-            completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-            &req,
-        )
+        .create(completed_with_email("a@example.com"), &req)
         .await
         .unwrap();
 
@@ -1042,15 +1137,16 @@ async fn failed_replacement_insert_preserves_the_superseded_session() {
         .cookie_name("session".parse().unwrap())
         .cookie_path("/".parse().unwrap())
         .build();
-    let request = request_cookies(&store.pointer_cookie_headers(old_key).await.unwrap());
+    let request = request_cookies(
+        &store
+            .pointer_cookie_headers(old_key, old.expire_at())
+            .await
+            .unwrap(),
+    );
     external.set_fail_inserts(true);
 
     let result = store
-        .create(
-            completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-            &request,
-        )
+        .create(completed_with_email("a@example.com"), &request)
         .await;
 
     assert!(result.is_err());
@@ -1066,8 +1162,8 @@ async fn failed_superseded_delete_preserves_its_liveness_entry() {
     external.seed(&old);
     external.set_fail_deletes(true);
     let liveness = FakeLiveness::default();
-    let last_active = SystemTime::now() - Duration::from_hours(1);
-    liveness.set(old_key, last_active);
+    let last_active = Timestamp::now() - Duration::from_hours(1);
+    liveness.set(old_key, last_active, old.expire_at());
     let store = StoreBackedSessionStore::builder()
         .external(external.clone())
         .sealer(test_sealer().await)
@@ -1075,14 +1171,15 @@ async fn failed_superseded_delete_preserves_its_liveness_entry() {
         .cookie_path("/".parse().unwrap())
         .build()
         .with_liveness(liveness.clone(), LivenessConfig::default());
-    let request = request_cookies(&store.pointer_cookie_headers(old_key).await.unwrap());
+    let request = request_cookies(
+        &store
+            .pointer_cookie_headers(old_key, old.expire_at())
+            .await
+            .unwrap(),
+    );
 
     store
-        .create(
-            completed_with_email("a@example.com"),
-            Duration::from_hours(1),
-            &request,
-        )
+        .create(completed_with_email("a@example.com"), &request)
         .await
         .unwrap();
 
@@ -1114,7 +1211,6 @@ async fn create_without_pointer_cookie_touches_no_other_records() {
     store
         .create(
             completed_with_email("a@example.com"),
-            Duration::from_hours(1),
             &http::HeaderMap::new(),
         )
         .await
@@ -1241,7 +1337,7 @@ async fn delayed_refresh_save_preserves_newer_generation() {
     // Sequential calls explicitly schedule the interleaving without sleeps.
     use crate::test_support::rotating_token_response;
 
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let lifetime = Duration::from_hours(1);
     let headers = http::HeaderMap::new();
     let initial = rotating_token_response("token-0", now);
@@ -1281,7 +1377,7 @@ async fn delayed_refresh_save_preserves_newer_generation() {
     assert_eq!(retained.refresh_token(), second.refresh_token());
     assert_eq!(b.refresh_token(), second.refresh_token());
     assert_eq!(retained.token_expiry(), newer.token_expiry());
-    assert_eq!(b.state().refresh_revision, 2);
+    assert_eq!(b.state().refresh_revision(), 2);
 }
 
 /// A refresh-style token response with no `expires_in`, so the new expiry
@@ -1293,7 +1389,10 @@ fn refresh_token_response() -> TokenResponse {
         ))
         .token_type("Bearer")
         .build()
-        .into_token_response(None, std::time::SystemTime::now())
+        .into_token_response_with_receipt(
+            None,
+            crate::test_support::token_receipt(Timestamp::now()),
+        )
         .unwrap()
 }
 
@@ -1330,7 +1429,7 @@ async fn refresh_save_preserves_concurrent_update() {
     // concurrent `sid` write survived AND the refresh was applied.
     assert_eq!(snapshot.persisted.state.sid.as_deref(), Some("concurrent"));
     assert!(
-        snapshot.state().token_expiry > std::time::SystemTime::now() + Duration::from_mins(90),
+        snapshot.token_expiry() > Timestamp::now() + Duration::from_mins(90),
         "refresh must extend token_expiry via default_lifetime"
     );
     // The store holds the same merged state, at the post-merge version.
@@ -1364,7 +1463,7 @@ async fn refresh_save_failure_applies_refresh_in_memory() {
         .unwrap_err();
     assert_eq!(err.kind(), SessionErrorKind::Conflict);
     assert!(
-        snapshot.state().token_expiry > std::time::SystemTime::now() + Duration::from_mins(90),
+        snapshot.token_expiry() > Timestamp::now() + Duration::from_mins(90),
         "the in-memory session must carry the refreshed tokens"
     );
 }
@@ -1376,7 +1475,7 @@ async fn refresh_save_failure_applies_refresh_in_memory() {
 async fn refresh_retry_adopts_newer_session(#[case] committed: bool) {
     use crate::test_support::rotating_token_response;
 
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let lifetime = Duration::from_hours(1);
     let headers = http::HeaderMap::new();
     let first = rotating_token_response("token-1", now);
@@ -1401,7 +1500,7 @@ async fn refresh_retry_adopts_newer_session(#[case] committed: bool) {
     store.external.always_conflict = false;
     let key = pending.persisted().session_key;
     let (mut newer, _) = store.external.load(key).await.unwrap().unwrap();
-    let revision = newer.state().refresh_revision;
+    let revision = newer.state().refresh_revision();
     store
         .apply_refresh_and_save(&mut newer, &second, revision, lifetime, &headers)
         .await
@@ -1412,7 +1511,7 @@ async fn refresh_retry_adopts_newer_session(#[case] committed: bool) {
         .await
         .unwrap();
     assert_eq!(pending.refresh_token(), second.refresh_token());
-    assert_eq!(pending.state().refresh_revision, revision + 1);
+    assert_eq!(pending.state().refresh_revision(), revision + 1);
     assert_eq!(store.external.stored_version(), version);
 }
 
@@ -1432,7 +1531,7 @@ async fn refresh_revision_survives_non_rotating_tokens_and_duplicate_retry() {
         )
         .await
         .unwrap();
-    assert_eq!(snapshot.state().refresh_revision, 1);
+    assert_eq!(snapshot.state().refresh_revision(), 1);
     let expiry = snapshot.token_expiry();
     // Same precondition after a lost acknowledgement: no second write or
     // reapplication, even when token equality cannot distinguish refreshes.
@@ -1455,7 +1554,7 @@ async fn refresh_rechecks_revision_after_cas_conflict() {
     let mut snapshot = test_session();
     let mut external = VersioningStore::with(snapshot.clone());
     *external.inject_once.get_mut().unwrap() = Some(|s| {
-        s.persisted.state.refresh_revision = 1;
+        s.set_refresh_revision(1);
         s.persisted.state.sid = Some("winning-refresh".to_owned());
     });
     let store = store_over(external).await;
@@ -1471,7 +1570,7 @@ async fn refresh_rechecks_revision_after_cas_conflict() {
         .await
         .unwrap();
     assert_eq!(store.external.stored_version(), 1);
-    assert_eq!(snapshot.state().refresh_revision, 1);
+    assert_eq!(snapshot.state().refresh_revision(), 1);
     assert_eq!(snapshot.sid(), Some("winning-refresh"));
     assert_eq!(snapshot.token_expiry(), old_expiry);
 }
@@ -1479,7 +1578,7 @@ async fn refresh_rechecks_revision_after_cas_conflict() {
 #[tokio::test]
 async fn refresh_revision_never_wraps() {
     let mut snapshot = test_session();
-    snapshot.persisted.state.refresh_revision = u64::MAX;
+    snapshot.set_refresh_revision(u64::MAX);
     let store = store_over(VersioningStore::with(snapshot.clone())).await;
     let error = store
         .apply_refresh_and_save(
@@ -1531,7 +1630,7 @@ async fn observed_teardown_preserves_newer_refresh() {
     // committed before the teardown loaded the record.
     let snapshot = test_session();
     let mut winner = snapshot.clone();
-    winner.persisted.state.refresh_revision = 1;
+    winner.set_refresh_revision(1);
     winner.persisted.state.sid = Some("winning-refresh".to_owned());
     let store = store_over(VersioningStore::with(winner)).await;
 
@@ -1550,14 +1649,14 @@ async fn observed_teardown_rechecks_revision_after_cas_conflict() {
     let snapshot = test_session();
     let mut external = VersioningStore::with(snapshot.clone());
     *external.inject_once.get_mut().unwrap() = Some(|s| {
-        s.persisted.state.refresh_revision = 1;
+        s.set_refresh_revision(1);
         s.persisted.state.sid = Some("winning-refresh".to_owned());
     });
     let store = store_over(external).await;
 
     let current = store.revoke_observed_session(&snapshot).await.unwrap();
 
-    assert_eq!(current.unwrap().state().refresh_revision, 1);
+    assert_eq!(current.unwrap().state().refresh_revision(), 1);
     let (stored, version) = store.external.load(Uuid::nil()).await.unwrap().unwrap();
     assert_eq!(version, 1);
     assert_eq!(stored.sid(), Some("winning-refresh"));
@@ -1601,7 +1700,7 @@ async fn tombstone_reads_as_missing_when_delete_fails() {
     let (stored, _) = store.external.load(Uuid::nil()).await.unwrap().unwrap();
     assert!(stored.state().terminated);
     assert!(stored.refresh_token().is_none());
-    assert_eq!(stored.state().refresh_revision, 1);
+    assert_eq!(stored.state().refresh_revision(), 1);
     let key = snapshot.persisted().session_key;
     assert_eq!(
         store.update(key, |_| {}).await.err().map(|e| e.kind()),
@@ -1638,7 +1737,7 @@ async fn tombstoned_pointer_loads_as_missing_session() {
     })
     .await;
     let cookies = store
-        .pointer_cookie_headers(snapshot.persisted().session_key)
+        .pointer_cookie_headers(snapshot.persisted().session_key, snapshot.expire_at())
         .await
         .unwrap();
     store.revoke_observed_session(&snapshot).await.unwrap();
@@ -1674,6 +1773,7 @@ async fn update_missing_session_is_not_found() {
 async fn pointer_cookie_roundtrips_uuid() {
     let session = test_session();
     let original_key = session.persisted.session_key;
+    let deadline = session.expire_at();
     let store = StoreBackedSessionStore::builder()
         .external(MinimalExternalStore(session.clone()))
         .sealer(test_sealer().await)
@@ -1682,7 +1782,10 @@ async fn pointer_cookie_roundtrips_uuid() {
         .build();
 
     // Seal a pointer cookie, then read it back through the request-side path.
-    let headers_out = store.pointer_cookie_headers(original_key).await.unwrap();
+    let headers_out = store
+        .pointer_cookie_headers(original_key, deadline)
+        .await
+        .unwrap();
     // The pointer cookie is the one whose value is non-empty (the kid
     // sidecar is a Max-Age=0 clear for the no-identity test cipher).
     let pointer = headers_out
@@ -1726,10 +1829,10 @@ async fn pointer_cookie_uses_remaining_absolute_lifetime() {
         .cookie_name("session".parse().unwrap())
         .cookie_path("/".parse().unwrap())
         .build();
-    let deadline = SystemTime::now() + Duration::from_millis(1_500);
+    let deadline = Timestamp::now() + Duration::from_millis(1_500);
 
     let headers = store
-        .pointer_cookie_headers_with_deadline(session.persisted.session_key, Some(deadline))
+        .pointer_cookie_headers(session.persisted.session_key, deadline)
         .await
         .unwrap();
     let pointer = headers[0].to_str().unwrap();
@@ -1757,7 +1860,7 @@ async fn pointer_cookie_emits_kid_sidecar_when_cipher_has_identity() {
         .build();
 
     let headers_out = store
-        .pointer_cookie_headers(session.persisted.session_key)
+        .pointer_cookie_headers(session.persisted.session_key, session.expire_at())
         .await
         .unwrap();
     let expected_value = URL_SAFE_NO_PAD.encode("kid-7".as_bytes());
@@ -1784,6 +1887,7 @@ async fn read_pointer_cookie_falls_back_when_kid_names_wrong_configured_key() {
 
     let session = test_session();
     let original_key = session.persisted.session_key;
+    let deadline = session.expire_at();
     let store = StoreBackedSessionStore::builder()
         .external(MinimalExternalStore(session))
         .sealer(AeadV1Sealer::new(cipher))
@@ -1791,7 +1895,10 @@ async fn read_pointer_cookie_falls_back_when_kid_names_wrong_configured_key() {
         .cookie_path("/".parse().unwrap())
         .build();
 
-    let headers_out = store.pointer_cookie_headers(original_key).await.unwrap();
+    let headers_out = store
+        .pointer_cookie_headers(original_key, deadline)
+        .await
+        .unwrap();
     let pointer_value = headers_out
         .iter()
         .find_map(|h| {
@@ -1860,7 +1967,7 @@ impl ExternalSessionStore for EnrichedExternalStore {
     type SessionType = EnrichedStoreSession;
     type Version = i32;
 
-    async fn insert(&self, s: &EnrichedStoreSession, _: SystemTime) -> Result<(), SessionError> {
+    async fn insert(&self, s: &EnrichedStoreSession, _: Timestamp) -> Result<(), SessionError> {
         *self.0.lock().unwrap() = Some(s.email.clone());
         Ok(())
     }
@@ -1871,7 +1978,7 @@ impl ExternalSessionStore for EnrichedExternalStore {
         &self,
         _: &EnrichedStoreSession,
         _: i32,
-        _: SystemTime,
+        _: Timestamp,
     ) -> Result<SaveOutcome, SessionError> {
         Ok(SaveOutcome::Missing)
     }
@@ -1888,7 +1995,10 @@ fn completed_with_email(email: &str) -> crate::CompletedLogin {
         .access_token(crate::core::secrets::SecretString::new("access-token"))
         .token_type("Bearer")
         .build()
-        .into_token_response(None, std::time::SystemTime::now())
+        .into_token_response_with_receipt(
+            None,
+            crate::test_support::token_receipt(Timestamp::now()),
+        )
         .unwrap();
     let mut claims = crate::client::token::id_token::IdTokenClaims::default();
     claims.profile.email = Some(email.to_owned());
@@ -1922,10 +2032,7 @@ async fn build_with_claims_maps_claims_and_inserts() {
         });
 
     let (session, cookies) = store
-        .create_session(
-            &completed_with_email("user@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("user@example.com"))
         .await
         .expect("create succeeds");
     assert_eq!(session.email, "user@example.com");
@@ -1956,10 +2063,7 @@ async fn build_with_claims_error_fails_session_creation() {
     // The session types here aren't `Debug`, so assert on the `Err` arm
     // directly rather than via `expect_err`.
     let result = store
-        .create_session(
-            &completed_with_email("user@example.com"),
-            Duration::from_hours(1),
-        )
+        .create_session(&completed_with_email("user@example.com"))
         .await;
     assert!(
         matches!(&result, Err(e)
@@ -2043,7 +2147,7 @@ fn metrics_pointer_cookie_records_encrypt() {
             .cookie_path("/".parse().unwrap())
             .build();
         store
-            .pointer_cookie_headers(session.persisted.session_key)
+            .pointer_cookie_headers(session.persisted.session_key, session.expire_at())
             .await
             .unwrap();
     });
@@ -2069,7 +2173,7 @@ fn metrics_pointer_cookie_records_kid_when_cipher_has_identity() {
             .cookie_path("/".parse().unwrap())
             .build();
         store
-            .pointer_cookie_headers(session.persisted.session_key)
+            .pointer_cookie_headers(session.persisted.session_key, session.expire_at())
             .await
             .unwrap();
     });
@@ -2207,7 +2311,7 @@ fn metrics_read_pointer_cookie_success_records_ok() {
             .cookie_path("/".parse().unwrap())
             .build();
         let headers_out = store
-            .pointer_cookie_headers(session.persisted.session_key)
+            .pointer_cookie_headers(session.persisted.session_key, session.expire_at())
             .await
             .unwrap();
         // Simulate the browser sending back both the pointer cookie and
@@ -2253,13 +2357,14 @@ fn metrics_name_stamped_via_session_policy_labels_store_counters() {
             .apply_session_policy(
                 &SessionPolicy::builder()
                     .secure(true)
+                    .max_lifetime(Duration::from_hours(8))
                     .metrics_name("tenant-b")
                     .browser_callback_path("/".parse().unwrap())
                     .build(),
             )
             .unwrap();
         store
-            .pointer_cookie_headers(session.persisted.session_key)
+            .pointer_cookie_headers(session.persisted.session_key, session.expire_at())
             .await
             .unwrap();
     });
@@ -2293,13 +2398,14 @@ fn metrics_superseded_delete_records_deleted() {
             .cookie_name("session".parse().unwrap())
             .cookie_path("/".parse().unwrap())
             .build();
-        let req = request_cookies(&store.pointer_cookie_headers(old_key).await.unwrap());
+        let req = request_cookies(
+            &store
+                .pointer_cookie_headers(old_key, old.expire_at())
+                .await
+                .unwrap(),
+        );
         store
-            .create(
-                completed_with_email("a@example.com"),
-                Duration::from_hours(1),
-                &req,
-            )
+            .create(completed_with_email("a@example.com"), &req)
             .await
             .unwrap();
     });
@@ -2326,7 +2432,7 @@ fn metrics_liveness_read_failure_records_fail_open() {
             .build()
             .with_liveness(FailingLiveness, LivenessConfig::default());
         store
-            .check_liveness(&session, SystemTime::now(), true, None)
+            .check_liveness(&session, Timestamp::now(), true, session.expire_at())
             .await
             .unwrap();
     });

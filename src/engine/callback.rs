@@ -7,16 +7,34 @@ use serde::Deserialize;
 
 use super::{DiagnosticOperation, LoginEngine, LoginResponse, LoginStateCookie};
 use crate::{
-    CompletedLogin, DriverLoad, Session, SessionDriver,
-    client::grant::authorization_code::{CompleteInput, CompleteOutput},
+    CompletedLogin, DriverLoad, Session, SessionDriver, Timestamp,
+    client::grant::authorization_code::CompleteInput,
     cookie::{
         cookie_attrs, decode_payload, get_cookie, is_valid_oauth_state, login_state_cookie_name,
         login_state_cookie_name_prefix, login_state_cookie_names,
     },
-    core::{platform::SystemTime, prelude::*},
+    core::{platform::Duration, prelude::*},
     metrics::{LoginCompleteResult, normalize_as_error},
     url::base_url_as_string,
 };
+
+fn satisfies_callback_requirements(
+    completed: &CompletedLogin,
+    requirements: &crate::AuthRequirements,
+    now: Timestamp,
+) -> bool {
+    if requirements.is_empty() {
+        return true;
+    }
+    let claims = completed.id_token_claims();
+    let acr = claims.and_then(|c| c.acr.as_deref());
+    let auth_time = claims.and_then(|c| c.auth_time).map(|secs| {
+        Timestamp::UNIX_EPOCH
+            .checked_add(Duration::from_secs(secs))
+            .unwrap_or(Timestamp::MAX)
+    });
+    requirements.satisfied_by(acr, auth_time, now)
+}
 
 impl<SD> LoginEngine<SD>
 where
@@ -84,14 +102,10 @@ where
             .complete(&login_state.pending_state, complete_input)
             .await
         {
-            Ok(CompleteOutput {
-                token_response,
-                id_token,
-                ..
-            }) => CompletedLogin::builder()
-                .token_response(token_response)
-                .maybe_subject(id_token.as_ref().and_then(|jwt| jwt.sub.clone()))
-                .maybe_id_token_claims(id_token.map(|jwt| jwt.claims))
+            Ok(completed) => CompletedLogin::builder()
+                .token_response(completed.token_response)
+                .maybe_subject(completed.id_token.as_ref().and_then(|jwt| jwt.sub.clone()))
+                .maybe_id_token_claims(completed.id_token.map(|jwt| jwt.claims))
                 .build(),
             Err(e) => {
                 self.diagnose(DiagnosticOperation::Exchange, &e);
@@ -104,38 +118,58 @@ where
             }
         };
 
-        let (_new_session, session_cookies) = match self
-            .session_store
-            .create(completed_login, self.config.default_token_lifetime, headers)
-            .await
+        if let Some(ref requirements) = login_state.auth_requirements
+            && !satisfies_callback_requirements(&completed_login, requirements, self.clock.now())
         {
-            Ok(c) => c,
-            Err(e) => {
-                self.diagnose(DiagnosticOperation::Create, &e);
-                self.record_login_complete(&LoginCompleteResult::SessionCreateFailed, None);
-                return self.callback_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to create session",
-                    &cookie_name,
-                );
-            }
-        };
+            self.record_login_complete(&LoginCompleteResult::RequirementsNotMet, None);
+            return self.callback_error(
+                StatusCode::FORBIDDEN,
+                "authentication requirements not met",
+                &cookie_name,
+            );
+        }
+
+        let (_new_session, session_cookies) =
+            match self.session_store.create(completed_login, headers).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.diagnose(DiagnosticOperation::Create, &e);
+                    self.record_login_complete(&LoginCompleteResult::SessionCreateFailed, None);
+                    return self.callback_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to create session",
+                        &cookie_name,
+                    );
+                }
+            };
 
         self.record_login_complete(&LoginCompleteResult::Ok, None);
         self.build_callback_redirect(&login_state.original_url, headers, session_cookies)
     }
 
     /// Best-effort: whether the request already carries a session that passes
-    /// the absolute checks and holds an unexpired access token. Deliberately
-    /// skips refresh and liveness — this only picks between a friendly
-    /// redirect and a 400 on the callback's no-login-state path; the next
-    /// request runs the full [`load_session`](LoginEngine::load_session).
+    /// the absolute checks, baseline auth requirements, and (when upstream
+    /// tokens are enabled) holds an unexpired access token. Deliberately skips
+    /// refresh and liveness — this only picks between a friendly redirect and a
+    /// 400 on the callback's no-login-state path; the next request runs the
+    /// full [`load_session`](LoginEngine::load_session).
     async fn has_usable_session(&self, headers: &HeaderMap) -> bool {
         match self.session_store.load(headers).await {
             Ok(DriverLoad::Valid(session)) => {
-                let now = SystemTime::now();
-                self.session_teardown_reason(&session, now).is_none()
-                    && now < session.token_expiry()
+                let now = self.clock.now();
+                if self.session_teardown_reason(&session, now).is_some() {
+                    return false;
+                }
+                if let Some(ref reqs) = self.config.auth_requirements
+                    && !reqs.is_empty()
+                    && !session.satisfies(reqs, now)
+                {
+                    return false;
+                }
+                self.config.upstream_tokens.is_none()
+                    || session
+                        .upstream_tokens()
+                        .is_some_and(|tokens| now < tokens.token_expiry)
             }
             Ok(DriverLoad::Absent | DriverLoad::Invalid(_)) => false,
             Err(e) => {
@@ -252,7 +286,7 @@ where
             .map_err(|_| (StatusCode::BAD_REQUEST, "state cookie decryption failed"))?;
         let login_state = decode_payload::<LoginStateCookie>(&plaintext)
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "corrupt login state"))?;
-        let now = SystemTime::now();
+        let now = self.clock.now();
         // Symmetric with the session path (`session_teardown_reason`): a
         // `created_at` implausibly far ahead of the clock means a backwards
         // clock jump (the payload is sealed, so it cannot be forged), which

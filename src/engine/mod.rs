@@ -15,31 +15,23 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
-use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ConfigError, DefaultErrorPage, DriverLoad, ErrorPage, InvalidSessionReason, LivenessVerdict,
-    LoginConfig, Session, SessionDriver, SessionError, SessionErrorKind,
-    client::{
-        grant::{
-            authorization_code::{AuthorizationCodeGrant, PendingState},
-            core::{OAuth2ExchangeGrant as _, TokenResponse},
-            refresh::RefreshGrantParameters,
-        },
-        token::RefreshToken,
+    AuthRequirements, ConfigError, DefaultErrorPage, ErrorPage, InvalidSessionReason, LoginConfig,
+    SessionDriver, SessionError, SessionErrorKind, Timestamp,
+    client::grant::{
+        authorization_code::{AuthorizationCodeGrant, PendingState},
+        core::OAuth2ExchangeGrant as _,
     },
     cookie::SessionCipher,
     core::{
-        Error, OAuthErrorCode, RetryAdvice,
         crypto::seal::AeadSealerUnsealer,
-        platform::{Duration, MaybeSendSync, SystemTime, sleep},
-        serde_utils::time::unix_secs,
+        time::{Clock, Timer},
     },
     metrics::{LoginCompleteResult, LoginStartResult, RefreshResult},
-    session_state::bounded_time_add,
+    time::{elapsed_since, unix_secs},
 };
 
 /// Engine operation whose error was consumed rather than returned.
@@ -86,656 +78,24 @@ type DiagnosticHandler = Arc<dyn Fn(LoginDiagnostic<'_>) + Send + Sync>;
 mod callback;
 mod logout;
 mod redirect;
+mod refresh;
 mod request;
+mod response;
+mod session;
 
 pub use request::{error_chain, is_cors_preflight, is_cross_site_request, is_navigation_request};
+pub use response::{
+    DefaultPersistFailurePolicy, LoadedSession, LoginResponse, PendingPersist,
+    PendingPersistBuilder, PersistFailurePolicy, SetCookies, StepUpChallenge, TeardownReason,
+    TerminateSessionOutcome,
+};
+
+#[cfg(test)]
+use refresh::REFRESH_MAX_ATTEMPTS;
+use session::is_too_far_future;
 
 #[cfg(test)]
 mod tests;
-
-type EngineError = SessionError;
-
-// ── Public types ──────────────────────────────────────────────────────────────
-
-/// A framework-neutral HTTP response produced by the login engine.
-///
-/// Framework adapters convert this into their native response type via
-/// [`into_parts`](Self::into_parts) at the response boundary.
-#[must_use]
-pub enum LoginResponse {
-    /// A redirect: `302 Found` from GET contexts (login start, callback),
-    /// `303 See Other` after a POST (logout), which pins the follow-up
-    /// request to GET. The boundary also emits `Cache-Control: no-store`,
-    /// since these redirects carry session-bearing cookies.
-    Redirect {
-        /// The redirect status (`302` or `303`).
-        status: StatusCode,
-        /// The `Location` to redirect to.
-        location: HeaderValue,
-        /// `Set-Cookie` values to emit alongside the redirect: after the
-        /// callback they mint the initial session cookie, after logout they
-        /// clear it — every one must reach the response. Prefer
-        /// [`into_parts`](LoginResponse::into_parts), which cannot lose them.
-        set_cookies: Vec<HeaderValue>,
-    },
-    /// A response rendered with an explicit status, header set, and body.
-    Rendered {
-        /// HTTP status code.
-        status: StatusCode,
-        /// Response headers (may repeat a name, e.g. multiple `Set-Cookie`).
-        headers: Vec<(HeaderName, HeaderValue)>,
-        /// Response body.
-        body: Bytes,
-    },
-}
-
-impl LoginResponse {
-    /// The status code this response is served with.
-    #[must_use]
-    pub fn status(&self) -> StatusCode {
-        match self {
-            Self::Redirect { status, .. } | Self::Rendered { status, .. } => *status,
-        }
-    }
-
-    /// Converts this response into concrete HTTP parts: status, full header list,
-    /// and body (a [`Redirect`](Self::Redirect)'s headers are materialized here).
-    #[must_use]
-    pub fn into_parts(self) -> (StatusCode, Vec<(HeaderName, HeaderValue)>, Bytes) {
-        match self {
-            Self::Redirect {
-                status,
-                location,
-                set_cookies,
-            } => {
-                let mut headers = Vec::with_capacity(set_cookies.len() + 2);
-                headers.push((header::LOCATION, location));
-                headers.push((header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
-                for c in set_cookies {
-                    headers.push((header::SET_COOKIE, c));
-                }
-                (status, headers, Bytes::new())
-            }
-            Self::Rendered {
-                status,
-                headers,
-                body,
-            } => (status, headers, body),
-        }
-    }
-
-    /// The full header list this response is served with, materialized
-    /// (cloning). For non-clone access at the boundary prefer
-    /// [`into_parts`](Self::into_parts).
-    #[must_use]
-    pub fn headers(&self) -> Vec<(HeaderName, HeaderValue)> {
-        match self {
-            Self::Redirect {
-                location,
-                set_cookies,
-                ..
-            } => {
-                let mut headers = Vec::with_capacity(set_cookies.len() + 2);
-                headers.push((header::LOCATION, location.clone()));
-                headers.push((header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
-                for c in set_cookies {
-                    headers.push((header::SET_COOKIE, c.clone()));
-                }
-                headers
-            }
-            Self::Rendered { headers, .. } => headers.clone(),
-        }
-    }
-
-    /// Appends a header to a [`Rendered`](Self::Rendered) response; a no-op on
-    /// [`Redirect`](Self::Redirect).
-    fn push_rendered_header(&mut self, name: HeaderName, value: HeaderValue) {
-        if let Self::Rendered { headers, .. } = self {
-            headers.push((name, value));
-        }
-    }
-}
-
-/// Session `Set-Cookie` headers owed to the client's response.
-///
-/// A drop-guard around the cookie headers produced by
-/// [`load_session`](LoginEngine::load_session) and the explicit
-/// persist/save/terminate methods. Consume it with
-/// [`into_headers`](Self::into_headers) (or iterate it) and append every
-/// value to the outgoing response.
-///
-/// Dropping a **non-empty**, unconsumed `SetCookies` increments the optional
-/// dropped-work counter; dropping an empty guard (the steady state) is silent. For what a discarded cookie
-/// costs, see the [refresh explanation](crate::_docs::explanation::refresh).
-#[must_use = "session Set-Cookie headers must be appended to the response"]
-#[derive(Default)]
-pub struct SetCookies {
-    #[cfg(feature = "metrics")]
-    metrics_name: Option<Arc<str>>,
-    headers: Vec<HeaderValue>,
-    /// Test-only observer incremented when the guard fires, so tests can
-    /// assert drop detection deterministically (a global counter would race
-    /// across parallel tests).
-    #[cfg(test)]
-    drop_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-}
-
-impl SetCookies {
-    fn with_metrics_name(mut self, name: Option<&Arc<str>>) -> Self {
-        #[cfg(feature = "metrics")]
-        {
-            self.metrics_name = name.cloned();
-        }
-        #[cfg(not(feature = "metrics"))]
-        {
-            let _ = (&mut self, name);
-        }
-        self
-    }
-
-    fn metrics_name(&self) -> Option<&str> {
-        #[cfg(feature = "metrics")]
-        {
-            self.metrics_name.as_deref()
-        }
-        #[cfg(not(feature = "metrics"))]
-        {
-            let _ = self;
-            None
-        }
-    }
-
-    /// Wraps headers owed to the response. Crate-internal: adapters only
-    /// consume this type.
-    pub(crate) fn new(headers: Vec<HeaderValue>) -> Self {
-        Self {
-            headers,
-            #[cfg(test)]
-            drop_probe: None,
-            #[cfg(feature = "metrics")]
-            metrics_name: None,
-        }
-    }
-
-    /// `true` when there is nothing to append.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.headers.is_empty()
-    }
-
-    /// Number of `Set-Cookie` headers owed.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.headers.len()
-    }
-
-    /// Consumes the guard, returning the `Set-Cookie` values to append to the
-    /// response.
-    #[must_use = "session Set-Cookie headers must be appended to the response"]
-    pub fn into_headers(mut self) -> Vec<HeaderValue> {
-        std::mem::take(&mut self.headers)
-    }
-
-    /// Consumes the guard without counting a drop, dropping the cookies.
-    ///
-    /// Only correct when the response is already gone — e.g. a persistence
-    /// fallback that runs after the response was written, where non-delivery
-    /// is a fact rather than a bug. Everywhere else, append the cookies to
-    /// the response; to also report what could not be delivered, use
-    /// [`into_headers`](Self::into_headers) and inspect the result instead.
-    pub fn discard(mut self) {
-        self.headers.clear();
-    }
-
-    /// Attaches the test drop-probe — see [`Self::drop_probe`].
-    #[cfg(test)]
-    pub(crate) fn with_drop_probe(
-        mut self,
-        probe: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        self.drop_probe = Some(probe);
-        self
-    }
-}
-
-/// Consuming iteration for `response.extend(set_cookies)`-style appends;
-/// defuses the drop guard like [`into_headers`](SetCookies::into_headers).
-impl IntoIterator for SetCookies {
-    type Item = HeaderValue;
-    type IntoIter = std::vec::IntoIter<HeaderValue>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_headers().into_iter()
-    }
-}
-
-// Manual `Debug`: the values are live session cookies — print only the count.
-impl std::fmt::Debug for SetCookies {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("SetCookies")
-            .field(&self.headers.len())
-            .finish()
-    }
-}
-
-impl Drop for SetCookies {
-    fn drop(&mut self) {
-        // During unwinding the cookies are collateral of the panic — an error
-        // here would misdirect whoever is diagnosing that panic.
-        if self.headers.is_empty() || std::thread::panicking() {
-            return;
-        }
-        #[cfg(test)]
-        if let Some(probe) = &self.drop_probe {
-            probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        crate::metrics::emit_counter(
-            "huskarl.session.dropped",
-            [("operation", "set_cookies")],
-            self.metrics_name(),
-        );
-    }
-}
-
-/// Result of explicit session termination.
-///
-/// Browser clearing and authoritative server-side revocation are independent:
-/// even when revocation fails, the clears returned by [`into_parts`](Self::into_parts)
-/// must still be appended to the current response. Keeping both values in one
-/// outcome prevents an error return from accidentally discarding the browser
-/// action.
-#[must_use = "session cookie clears and the revocation result must both be handled"]
-pub struct TerminateSessionOutcome {
-    clears: SetCookies,
-    revocation: Result<(), SessionError>,
-}
-
-impl TerminateSessionOutcome {
-    /// Consumes the outcome into the browser clears and revocation result.
-    #[must_use = "append the cookie clears and inspect the revocation result"]
-    pub fn into_parts(self) -> (SetCookies, Result<(), SessionError>) {
-        (self.clears, self.revocation)
-    }
-}
-
-impl std::fmt::Debug for TerminateSessionOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TerminateSessionOutcome")
-            .field("clears", &self.clears.len())
-            .field("revocation", &self.revocation)
-            .finish()
-    }
-}
-
-/// The authentication state observed by [`LoginEngine::load_session`].
-///
-/// Loading classifies a request; it never redirects. The adapter decides
-/// whether a missing or cleared session requires login or may continue
-/// anonymously. This enum is intentionally exhaustive: adding a state causes
-/// a compile error at every adapter that must decide how to handle it.
-#[must_use]
-pub enum LoadedSession<S> {
-    /// The request carried no session cookie.
-    Missing,
-    /// A session was presented but torn down. `clears` must reach the final
-    /// response to drop the now-stale session cookies.
-    Cleared {
-        /// Why the session was torn down.
-        reason: TeardownReason,
-        /// `Set-Cookie` clears for the stale session cookies.
-        clears: SetCookies,
-    },
-    /// Authenticated, with no deferred store write required. Any `set_cookies`
-    /// must still be delivered on the final response.
-    Active {
-        /// The loaded session.
-        session: S,
-        /// `Set-Cookie` headers that must reach the final response (re-sealed
-        /// session cookies after an eager refresh, else empty); see
-        /// [`load_session`](LoginEngine::load_session) on caching.
-        set_cookies: SetCookies,
-    },
-    /// A session was presented, its access token has expired, and the token
-    /// refresh failed without an `invalid_grant` verdict — authentication
-    /// can be neither confirmed nor refuted right now. The session and its
-    /// cookies are retained so a later request can retry the refresh once the
-    /// authorization server recovers or the client configuration is fixed.
-    ///
-    /// Also returned when the refresh was conclusively rejected (or there was
-    /// no refresh token) but the session store failed while checking whether a
-    /// concurrent request had already refreshed the session. Tearing down on a
-    /// guess could log the user out of that request's new credentials. If
-    /// newer credentials are found but their access token has already expired,
-    /// this outcome also keeps the session for a later refresh.
-    ///
-    /// Serve a retryable error (e.g. `503` with `Retry-After`, via
-    /// [`LoginEngine::render_error`]). Do **not** treat the request as
-    /// anonymous: that would bounce the user into a login flow against the
-    /// same unavailable server, and an anonymous fallback page could leak
-    /// that state into caches keyed on the user.
-    RefreshUnavailable,
-    /// Authenticated, with a save owed after the inner handler responds.
-    /// Arises only when the eager persist of a refreshed session failed.
-    ActivePending {
-        /// The refreshed session together with the save owed for it. Serve
-        /// [`PendingPersist::session`] (or a shared
-        /// [`PendingPersist::session_arc`] handle) during the request, then
-        /// call [`PendingPersist::commit`] once the inner handler has
-        /// responded.
-        pending: PendingPersist<S>,
-    },
-}
-
-impl<S> LoadedSession<S> {
-    /// Convenience accessor: the session, when the request is authenticated.
-    pub fn session(&self) -> Option<&S> {
-        match self {
-            Self::Missing | Self::Cleared { .. } | Self::RefreshUnavailable => None,
-            Self::Active { session, .. } => Some(session),
-            Self::ActivePending { pending } => Some(pending.session()),
-        }
-    }
-}
-
-// Manual `Debug` so the impl holds without `S: Debug` and never prints the
-// session payload (which can carry tokens/PII) — only the variant and its
-// non-secret metadata.
-impl<S> std::fmt::Debug for LoadedSession<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Missing => f.write_str("Missing"),
-            Self::RefreshUnavailable => f.write_str("RefreshUnavailable"),
-            Self::Cleared { reason, clears } => f
-                .debug_struct("Cleared")
-                .field("reason", reason)
-                .field("clears", &clears.len())
-                .finish(),
-            Self::Active { set_cookies, .. } => f
-                .debug_struct("Active")
-                .field("set_cookies", &set_cookies.len())
-                .finish_non_exhaustive(),
-            Self::ActivePending { .. } => f.debug_struct("ActivePending").finish_non_exhaustive(),
-        }
-    }
-}
-
-/// The save owed by a [`LoadedSession::ActivePending`]: the refreshed session
-/// and the refresh response that must be re-committed, bound together so an
-/// adapter cannot pair a session with the wrong refresh. Hold it across the
-/// inner handler, then [`commit`](Self::commit) it in the response phase.
-///
-/// Serve the session during the request via [`session`](Self::session), or
-/// take a shared [`session_arc`](Self::session_arc) handle (e.g. for a
-/// request extension) — `commit` does not need the handle back.
-///
-/// Dropping an uncommitted `PendingPersist` forfeits the retry of the failed
-/// eager persist, so, like [`SetCookies`], the drop is detected at runtime
-/// and counted when `metrics` is enabled; for what a forfeited retry costs, see
-/// [refresh explanation](crate::_docs::explanation::refresh). The one
-/// legitimate abandonment (the session was deleted instead) is spelled
-/// [`abandon`](Self::abandon).
-#[must_use = "an owed session persist must be committed after the response"]
-pub struct PendingPersist<S> {
-    #[cfg(feature = "metrics")]
-    metrics_name: Option<Arc<str>>,
-    /// The loaded session, with the refresh applied in memory. Shared so
-    /// adapters can serve it while this value waits out the inner handler.
-    session: Arc<S>,
-    /// The refresh response to re-commit against fresh store state. Boxed to
-    /// keep the rare variant from inflating every [`LoadedSession`] returned,
-    /// and `Some` until [`commit`](Self::commit) or [`abandon`](Self::abandon)
-    /// consumes it — `Drop` reports a still-armed guard.
-    token_response: Option<Box<TokenResponse>>,
-    /// Revision observed before exchange, retained even if the eager write
-    /// committed but its acknowledgement was lost.
-    expected_refresh_revision: u64,
-    /// Test-only observer incremented when the guard fires, so tests can
-    /// assert drop detection deterministically — same rationale as
-    /// [`SetCookies::drop_probe`].
-    #[cfg(test)]
-    drop_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-}
-
-#[bon::bon]
-impl<S> PendingPersist<S> {
-    fn with_metrics_name(mut self, name: Option<&Arc<str>>) -> Self {
-        #[cfg(feature = "metrics")]
-        {
-            self.metrics_name = name.cloned();
-        }
-        #[cfg(not(feature = "metrics"))]
-        {
-            let _ = (&mut self, name);
-        }
-        self
-    }
-
-    fn metrics_name(&self) -> Option<&str> {
-        #[cfg(feature = "metrics")]
-        {
-            self.metrics_name.as_deref()
-        }
-        #[cfg(not(feature = "metrics"))]
-        {
-            let _ = self;
-            None
-        }
-    }
-
-    /// Pairs a refreshed session with the refresh response whose persist is
-    /// owed. [`LoginEngine::load_session`] constructs these; the constructor
-    /// is public so adapter tests can fabricate the deferred-persist path
-    /// without arranging a failing store.
-    /// `expected_refresh_revision` must be the revision from before exchange,
-    /// not one inferred from the already-refreshed session.
-    #[builder]
-    pub fn new(session: S, token_response: TokenResponse, expected_refresh_revision: u64) -> Self {
-        Self {
-            session: Arc::new(session),
-            token_response: Some(Box::new(token_response)),
-            expected_refresh_revision,
-            #[cfg(test)]
-            drop_probe: None,
-            #[cfg(feature = "metrics")]
-            metrics_name: None,
-        }
-    }
-
-    /// Attaches the test drop-probe — see [`Self::drop_probe`].
-    #[cfg(test)]
-    pub(crate) fn with_drop_probe(
-        mut self,
-        probe: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        self.drop_probe = Some(probe);
-        self
-    }
-
-    /// The refreshed session (the owed refresh is already applied in memory).
-    #[must_use]
-    pub fn session(&self) -> &S {
-        &self.session
-    }
-
-    /// A shared handle to the session, for serving it while this value waits
-    /// out the inner handler. The handle never has to be returned: one still
-    /// alive at [`commit`](Self::commit) time keeps its pre-commit view and
-    /// the commit proceeds on a clone.
-    #[must_use]
-    pub fn session_arc(&self) -> Arc<S> {
-        Arc::clone(&self.session)
-    }
-
-    /// Commits the owed refresh after the inner service responded, returning
-    /// [`SetCookies`] to append. The refresh is re-committed through the same
-    /// merge-safe path as the eager persist, so a concurrent
-    /// [`StoreBackedSessionStore::update`] landing in between is preserved.
-    /// `request_headers` are the original request cookies (used by
-    /// cookie-backed stores to clear stale slots); see
-    /// [`LoginEngine::load_session`] on response caching.
-    ///
-    /// This is why the session type must be `Clone`: a
-    /// [`session_arc`](Self::session_arc) handle still alive at commit time
-    /// keeps its pre-commit view, and the commit proceeds on a clone.
-    ///
-    /// [`StoreBackedSessionStore::update`]: crate::StoreBackedSessionStore::update
-    ///
-    /// # Cancellation
-    ///
-    /// Once polled, this future disarms the dropped-persist guard before awaiting
-    /// the store. Cancellation during that await emits neither a dropped-persist
-    /// count nor a completed-operation result. The backend may already have
-    /// committed; cancellation does not establish whether persistence succeeded.
-    /// Dropping an unpolled commit future still drops an armed guard.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError`] if the session store fails to write.
-    pub async fn commit<SD>(
-        mut self,
-        engine: &LoginEngine<SD>,
-        request_headers: &HeaderMap,
-    ) -> Result<SetCookies, SessionError>
-    where
-        SD: SessionDriver<SessionType = S>,
-        // Always satisfiable: the trait requires `SessionType: Clone`, but
-        // rustc does not carry that bound through the `SessionType = S`
-        // equality, so it is restated here for `Arc::make_mut`.
-        S: Clone,
-    {
-        // Taking the response disarms the drop guard; it is present here by
-        // construction — only `commit` and `abandon` remove it, and both
-        // consume `self`.
-        let Some(token_response) = self.token_response.take() else {
-            return Ok(SetCookies::default());
-        };
-        // Post-response the serving handles are normally gone, so this mutates
-        // in place; a handle a handler stashed away keeps its pre-commit view
-        // and the commit works on a clone instead.
-        let session = Arc::make_mut(&mut self.session);
-        engine
-            .session_store
-            .apply_refresh_and_save(
-                session,
-                &token_response,
-                self.expected_refresh_revision,
-                engine.config.default_token_lifetime,
-                request_headers,
-            )
-            .await
-            .map(|headers| engine.set_cookies(headers))
-    }
-
-    /// Defuses the drop guard without committing — only correct when the owed
-    /// save became moot because the session was deleted instead.
-    pub fn abandon(mut self) {
-        self.token_response = None;
-    }
-}
-
-// Manual `Debug` for the same reason as [`LoadedSession`]: never print the
-// session payload or the token response.
-impl<S> std::fmt::Debug for PendingPersist<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingPersist").finish_non_exhaustive()
-    }
-}
-
-impl<S> Drop for PendingPersist<S> {
-    fn drop(&mut self) {
-        // During unwinding the owed persist is collateral of the panic — an
-        // error here would misdirect whoever is diagnosing that panic.
-        if self.token_response.is_none() || std::thread::panicking() {
-            return;
-        }
-        #[cfg(test)]
-        if let Some(probe) = &self.drop_probe {
-            probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        crate::metrics::emit_counter(
-            "huskarl.session.dropped",
-            [("operation", "persist")],
-            self.metrics_name(),
-        );
-    }
-}
-
-/// Why [`LoginEngine::load_session`] tore down a presented session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-#[non_exhaustive]
-pub enum TeardownReason {
-    /// The [`SessionLifetime::Bounded`](crate::SessionLifetime::Bounded) cap
-    /// exceeded.
-    MaxLifetime,
-    /// Idle timeout exceeded (server-side liveness verdict
-    /// [`crate::LivenessVerdict::Expired`]).
-    IdleTimeout,
-    /// Session timestamps too far in the future — corrupt or forged.
-    ClockSkew,
-    /// The authorization server rejected the refresh token with
-    /// `invalid_grant`.
-    RefreshRejected,
-    /// The access token expired and the session holds no refresh token.
-    NoRefreshToken,
-    /// Session-shaped browser state was malformed, undecryptable, or pointed
-    /// to a record that no longer exists.
-    InvalidSession,
-}
-
-impl TeardownReason {
-    /// Returns a `&'static str` suitable for use as a Prometheus label value.
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        self.into()
-    }
-}
-
-/// Decides how a framework adapter reacts when the deferred save of a
-/// refreshed session fails.
-///
-/// The inner handler has already run (including side effects) by the time this
-/// is called; a replacement response will cause well-behaved clients to retry.
-pub trait PersistFailurePolicy: MaybeSendSync + 'static {
-    /// Decide what to do after a [`LoadedSession::ActivePending`] save failed.
-    /// `Some(response)` replaces the handler's response; `None` lets it pass
-    /// through.
-    fn handle(&self, error: &SessionError) -> Option<LoginResponse>;
-}
-
-/// Default policy: fail closed when the refreshed-session save fails, replacing
-/// the response to force a clean retry.
-///
-/// The replacement status is derived from a [`SessionError`]'s
-/// [`SessionErrorKind`]: [`Conflict`](SessionErrorKind::Conflict) → `409`,
-/// [`Gone`](SessionErrorKind::Gone) → `401`,
-/// [`Crypto`](SessionErrorKind::Crypto)/[`Encoding`](SessionErrorKind::Encoding)/
-/// [`Store`](SessionErrorKind::Store) → `500`, and
-/// [`Unavailable`](SessionErrorKind::Unavailable) → `503`.
-pub struct DefaultPersistFailurePolicy;
-
-impl PersistFailurePolicy for DefaultPersistFailurePolicy {
-    fn handle(&self, error: &SessionError) -> Option<LoginResponse> {
-        let status = match error.kind() {
-            SessionErrorKind::Gone => StatusCode::UNAUTHORIZED,
-            SessionErrorKind::Conflict => StatusCode::CONFLICT,
-            SessionErrorKind::Crypto | SessionErrorKind::Encoding | SessionErrorKind::Store => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-            SessionErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        let mut headers = vec![(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
-        if status == StatusCode::UNAUTHORIZED {
-            headers.push((header::WWW_AUTHENTICATE, HeaderValue::from_static("Cookie")));
-        }
-        Some(LoginResponse::Rendered {
-            status,
-            // Same rule as every engine-rendered response: session-adjacent
-            // responses are never cacheable.
-            headers,
-            body: Bytes::new(),
-        })
-    }
-}
 
 // ── Internal types ────────────────────────────────────────────────────────────
 
@@ -749,12 +109,17 @@ struct LoginStateCookie {
     /// Cookies sealed before this field existed decode as the epoch (treated
     /// as expired).
     #[serde(with = "unix_secs", default = "unix_epoch")]
-    created_at: SystemTime,
+    created_at: Timestamp,
+    /// Effective authentication requirements (`acr_values` / `max_age`) for
+    /// this flow (baseline tightened with any per-route step-up requirements),
+    /// verified against the returned ID token on callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_requirements: Option<AuthRequirements>,
 }
 
 /// `#[serde(default)]` helper — see [`LoginStateCookie::created_at`].
-fn unix_epoch() -> SystemTime {
-    SystemTime::UNIX_EPOCH
+fn unix_epoch() -> Timestamp {
+    Timestamp::UNIX_EPOCH
 }
 
 /// AEAD associated data for the login-state cookie: `"login_state:{state}"`.
@@ -783,6 +148,8 @@ pub(super) fn login_state_aad(state: &str) -> Vec<u8> {
 /// for routing, session loading, and response handling.
 #[non_exhaustive]
 pub struct LoginEngine<SD> {
+    clock: Arc<dyn Clock>,
+    timer: Arc<dyn Timer>,
     /// The login configuration.
     config: LoginConfig,
     grant: AuthorizationCodeGrant,
@@ -812,6 +179,10 @@ where
     /// Builds a [`LoginEngine`]; invoked via `LoginEngine::builder()`.
     ///
     /// `grant` drives the OAuth flow per its own configuration.
+    /// Its [`Clock`] and [`Timer`] are shared with the engine; its clock is
+    /// also applied to the session driver. Configure time providers on the
+    /// grant to control session creation, expiry, cookie lifetimes, and retry
+    /// waits together.
     ///
     /// `sealer` seals the short-lived login-state cookie. Optional: defaults
     /// to the store's own sealer ([`SessionDriver::session_sealer`]); the seals
@@ -856,6 +227,8 @@ where
         // the builder ran; stale derived paths must not bypass cookie-scope
         // validation or leak into login-state cookies.
         config.validate_and_recompute()?;
+        let clock = grant.clock();
+        let timer = grant.timer();
 
         // The client-facing origin is the single source of truth: the grant's
         // `redirect_uri`. Reconstruct the base URL from its origin joined with
@@ -907,12 +280,20 @@ where
 
         // Single source of truth for cookie security and session lifetime:
         // stamp the store with the reconstructed `secure` and the
-        // `session_lifetime` bound, so session cookies share one
+        // `max_lifetime` bound, so session cookies share one
         // `secure`/`__Host-` policy and no cookie outlives the session cap.
         let mut session_store = session_store;
         let session_policy = crate::session::SessionPolicy::builder()
+            .clock(clock.clone())
             .secure(secure)
-            .maybe_max_lifetime(config.session_lifetime.bound())
+            .max_lifetime(config.max_lifetime)
+            .maybe_upstream_default_lifetime(
+                config
+                    .upstream_tokens
+                    .as_ref()
+                    .map(|cfg| cfg.default_token_lifetime),
+            )
+            .retain_id_token(config.logout.as_ref().is_some_and(|l| l.retain_id_token))
             .maybe_metrics_name(metrics_name.as_deref())
             .browser_callback_path(config.browser_callback_path.clone())
             .maybe_browser_logout_path(config.browser_logout_path.clone())
@@ -922,6 +303,8 @@ where
         // shared-key setup (and its safety argument) without reimplementing it.
         let sealer = sealer.unwrap_or_else(|| session_store.session_sealer());
         Ok(Self {
+            clock,
+            timer,
             config,
             grant,
             session_store,
@@ -935,7 +318,7 @@ where
     }
 }
 
-// ── Core logic ────────────────────────────────────────────────────────────────
+// ── Accessors, routing, authorization, error rendering, and telemetry ─────────
 
 impl<SD> LoginEngine<SD>
 where
@@ -1032,385 +415,66 @@ where
         resp
     }
 
-    /// Loads and validates the session from request cookies, refreshing the
-    /// access token if near expiry. Returns a session state without producing
-    /// an HTTP response; store failures return [`SessionError`]. A successful
-    /// refresh is persisted eagerly, yielding [`LoadedSession::Active`] (or
-    /// [`LoadedSession::ActivePending`] if that persist failed).
+    /// Produces the default response for [`LoadedSession::RefreshUnavailable`].
     ///
-    /// # Response caching
+    /// Renders `503 Service Unavailable` through the configured [`ErrorPage`],
+    /// with `Cache-Control: no-store` and `Retry-After: 5`. The five-second delay
+    /// is local retry guidance, not a delay supplied by the authorization server
+    /// or a guarantee of recovery. The outcome carries no provider retry advice.
     ///
-    /// Any response carrying session `Set-Cookie` values — `Active`'s
-    /// `set_cookies`, [`LoadedSession::Cleared`]'s clears, or those from
-    /// [`PendingPersist::commit`] — MUST be made non-cacheable by the
-    /// adapter, or a shared cache could replay a session cookie.
+    /// This only builds a response: it neither starts a login flow nor clears
+    /// the existing session. Use [`render_error`](Self::render_error) and a
+    /// custom response if the application needs different retry guidance.
+    pub fn refresh_unavailable_response(&self) -> LoginResponse {
+        let mut response = self.build_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session refresh unavailable",
+        );
+        response.push_rendered_header(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        response
+    }
+
+    /// Produces a default response for a classified session error, rendered
+    /// through the configured [`ErrorPage`] with `Cache-Control: no-store`.
     ///
-    /// # Errors
+    /// Uses the same status mapping as [`DefaultPersistFailurePolicy`]:
+    /// [`Unavailable`](SessionErrorKind::Unavailable) → `503`,
+    /// [`Conflict`](SessionErrorKind::Conflict) → `409`,
+    /// [`Gone`](SessionErrorKind::Gone) → `401` with `WWW-Authenticate: Cookie`,
+    /// and all other kinds → `500`. No retry delay is inferred from the error.
     ///
-    /// Returns [`SessionError`] if the session store fails to load.
-    pub async fn load_session(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<LoadedSession<SD::SessionType>, SessionError> {
-        let session = match self.session_store.load(headers).await? {
-            DriverLoad::Absent => return Ok(LoadedSession::Missing),
-            DriverLoad::Valid(session) => session,
-            DriverLoad::Invalid(invalid_reason) => {
-                let reason = TeardownReason::InvalidSession;
-                self.record_teardown_with_invalid_reason(reason, Some(invalid_reason));
-                return Ok(LoadedSession::Cleared {
-                    reason,
-                    clears: self.set_cookies(self.session_store.clear_session_cookies(headers)),
-                });
-            }
-        };
-
-        let now = SystemTime::now();
-
-        if let Some(reason) = self.session_teardown_reason(&session, now) {
-            let clears = self.terminate_best_effort(&session, headers).await;
-            self.record_teardown(reason);
-            return Ok(LoadedSession::Cleared { reason, clears });
+    /// The public message is generic; error context and sources are not passed
+    /// to the renderer. The adapter remains responsible for observing the
+    /// returned error. This helper performs no store work or session teardown.
+    /// For a deferred save failure after the application handler has run, let
+    /// [`PersistFailurePolicy`] decide whether to replace its response.
+    pub fn session_error_response(&self, error: &SessionError) -> LoginResponse {
+        let status = session_error_status(error.kind());
+        let mut response = self.build_error_response(status, "session unavailable");
+        if status == StatusCode::UNAUTHORIZED {
+            response
+                .push_rendered_header(header::WWW_AUTHENTICATE, HeaderValue::from_static("Cookie"));
         }
-
-        // Server-side liveness. `check_liveness` returns the idle verdict
-        // (always, so expiry is enforced) and, when this request counts as
-        // activity under the configured `ActivityPolicy`, records it as a side
-        // effect (throttled in the store). It is `Untracked` for cookie sessions
-        // and store-backed sessions without a liveness store, and fails open so
-        // an outage never expires a session. The engine acts only on `Expired`.
-        let record_activity = self.config.activity_policy.counts_as_activity(headers);
-        // Effective absolute deadline (frozen `expire_at` tightened by the
-        // live config cap; `None` under a delegated lifetime). The store
-        // combines it with the activity horizon into the liveness entry's
-        // TTL — see `check_liveness` in store_session.rs.
-        let expire_at = self.session_deadline(&session);
-        if self
-            .session_store
-            .check_liveness(&session, now, record_activity, expire_at)
-            .await?
-            == LivenessVerdict::Expired
-        {
-            let clears = self.terminate_best_effort(&session, headers).await;
-            let reason = TeardownReason::IdleTimeout;
-            self.record_teardown(reason);
-            return Ok(LoadedSession::Cleared { reason, clears });
-        }
-
-        if refresh_due(
-            session.token_expiry(),
-            now,
-            self.config.token_refresh_margin,
-            &mut rand::rng(),
-        ) {
-            return Ok(self.refresh_or_clear(session, headers).await);
-        }
-
-        Ok(LoadedSession::Active {
-            session,
-            set_cookies: SetCookies::default(),
-        })
+        response
     }
 
-    /// Produces a response that asks the client to authenticate: `302 Found`
-    /// to the authorization server for browser navigation (current URL sealed
-    /// in a cookie for return), `401 Unauthorized` for API/XHR.
-    pub async fn redirect_to_login(&self, headers: &HeaderMap, uri: &Uri) -> LoginResponse {
-        if !is_navigation_request(headers) {
-            // RFC 9110 §15.5.2: a 401 MUST carry `WWW-Authenticate`. No
-            // scheme is registered for cookie-session auth; `Cookie` is a
-            // syntactically valid scheme token that names the mechanism
-            // without inviting bearer tokens this middleware won't accept.
-            let mut resp =
-                self.build_error_response(StatusCode::UNAUTHORIZED, "authentication required");
-            resp.push_rendered_header(header::WWW_AUTHENTICATE, HeaderValue::from_static("Cookie"));
-            return resp;
-        }
-        match self.redirect_to_as(uri).await {
-            Ok(resp) => {
-                self.record_login_start(&LoginStartResult::Ok);
-                resp
-            }
-            Err(e) => {
-                self.diagnose(DiagnosticOperation::Start, &e);
-                self.record_login_start(&LoginStartResult::Error);
-                self.build_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to start login",
-                )
-            }
-        }
+    /// Renders an error response through the configured [`ErrorPage`].
+    pub fn render_error(&self, status: StatusCode, message: &str) -> LoginResponse {
+        self.build_error_response(status, message)
     }
 
-    /// The session's effective absolute deadline: the earlier of the deadline
-    /// frozen into the session at login ([`Session::expire_at`]) and the one
-    /// the live config implies (`created_at` + the current
-    /// [`SessionLifetime::Bounded`](crate::SessionLifetime) cap). The minimum
-    /// is what makes cap changes one-directional for existing sessions — see
-    /// [`Bounded`](crate::SessionLifetime::Bounded).
-    fn session_deadline(&self, session: &SD::SessionType) -> Option<SystemTime> {
-        let configured = self
-            .config
-            .session_lifetime
-            .bound()
-            .map(|max| bounded_time_add(session.created_at(), max));
-        match (session.expire_at(), configured) {
-            (Some(frozen), Some(configured)) => Some(frozen.min(configured)),
-            (frozen, configured) => frozen.or(configured),
-        }
-    }
-
-    /// Returns the teardown reason from the absolute checks (clock skew, max
-    /// lifetime), or `None`. Idle timeout is enforced separately via
-    /// [`SessionDriver::check_liveness`].
-    fn session_teardown_reason(
-        &self,
-        session: &SD::SessionType,
-        now: SystemTime,
-    ) -> Option<TeardownReason> {
-        if is_too_far_future(session.created_at(), now) {
-            return Some(TeardownReason::ClockSkew);
-        }
-        if let Some(deadline) = self.session_deadline(session)
-            && now > deadline
-        {
-            return Some(TeardownReason::MaxLifetime);
-        }
-        None
-    }
-
-    /// Exchanges the refresh token. Any failure other than `invalid_grant`
-    /// retains the session: it keeps serving while the access token is still
-    /// valid, and yields [`LoadedSession::RefreshUnavailable`] after expiry
-    /// (fail the request, not the session). Only `invalid_grant` — or an
-    /// expired access token with no refresh token — tears the session down
-    /// and emits cookie clears, but only if no concurrent request has committed
-    /// newer credentials first.
-    async fn refresh_or_clear(
-        &self,
-        mut session: SD::SessionType,
-        headers: &HeaderMap,
-    ) -> LoadedSession<SD::SessionType> {
-        let expected_refresh_revision = session.state().refresh_revision;
-        let Some(rt) = session.refresh_token().cloned() else {
-            // The refresh margin schedules proactive refresh; it does not
-            // shorten the lifetime of a token that cannot be refreshed.
-            if SystemTime::now() < session.token_expiry() {
-                return LoadedSession::Active {
-                    session,
-                    set_cookies: SetCookies::default(),
-                };
-            }
-            return self
-                .teardown_observed(
-                    &session,
-                    headers,
-                    TeardownReason::NoRefreshToken,
-                    &RefreshResult::NoRefreshToken,
-                )
-                .await;
-        };
-        match self.refresh_with_retry(&rt).await {
-            Ok(token_response) => {
-                self.record_refresh(&RefreshResult::Ok);
-                // Persist eagerly rather than waiting for the adapter's
-                // post-response phase: with refresh-token rotation, a later
-                // phase that is skipped or fails would strand the rotated
-                // token and lock the session out. The driver applies the
-                // refresh as a replayable mutation (store-backed sessions
-                // commit via CAS so a concurrent `update` is merged, not
-                // overwritten). On failure, fall back to `ActivePending` so
-                // the adapter's persist step (and its `PersistFailurePolicy`)
-                // gets a second attempt.
-                match self
-                    .session_store
-                    .apply_refresh_and_save(
-                        &mut session,
-                        &token_response,
-                        expected_refresh_revision,
-                        self.config.default_token_lifetime,
-                        headers,
-                    )
-                    .await
-                {
-                    Ok(set_cookies) => LoadedSession::Active {
-                        session,
-                        set_cookies: self.set_cookies(set_cookies),
-                    },
-                    Err(e) if e.kind() == SessionErrorKind::Gone => {
-                        let reason = self
-                            .session_teardown_reason(&session, SystemTime::now())
-                            .unwrap_or(TeardownReason::InvalidSession);
-                        let invalid_reason = (reason == TeardownReason::InvalidSession)
-                            .then_some(InvalidSessionReason::SessionNotFound);
-                        self.record_teardown_with_invalid_reason(reason, invalid_reason);
-                        LoadedSession::Cleared {
-                            reason,
-                            clears: self
-                                .set_cookies(self.session_store.clear_session_cookies(headers)),
-                        }
-                    }
-                    Err(e) => {
-                        self.diagnose(DiagnosticOperation::EagerPersist, &e);
-                        LoadedSession::ActivePending {
-                            pending: PendingPersist::builder()
-                                .session(session)
-                                .token_response(token_response)
-                                .expected_refresh_revision(expected_refresh_revision)
-                                .build()
-                                .with_metrics_name(self.metrics_name.as_ref()),
-                        }
-                    }
-                }
-            }
-            // `invalid_grant` is the only response that says something about
-            // the refresh token itself (RFC 6749 §5.2): invalid, expired,
-            // revoked — possibly by reuse detection. Tear the session down
-            // unless a concurrent request has already committed a newer one
-            // (it rotated the token we sent).
-            Err(e) if rejects_refresh_token(&e) => {
-                self.diagnose(DiagnosticOperation::Refresh, &e);
-                self.teardown_observed(
-                    &session,
-                    headers,
-                    TeardownReason::RefreshRejected,
-                    &RefreshResult::Failed,
-                )
-                .await
-            }
-            // Every other failure — transient, a client or configuration
-            // error, an unparseable or oversized response — refutes nothing
-            // about this session. Re-read the clock: the retry loop slept, and
-            // the token may have expired while we were waiting.
-            Err(e) if SystemTime::now() < session.token_expiry() => {
-                self.diagnose(DiagnosticOperation::Refresh, &e);
-                self.record_refresh(&RefreshResult::FailedRetained);
-                // Rare transient path — retain as-is without an activity touch;
-                // the next request re-evaluates liveness.
-                LoadedSession::Active {
-                    session,
-                    set_cookies: SetCookies::default(),
-                }
-            }
-            // Failure past token expiry: authentication can be neither
-            // confirmed nor refuted, so fail the *request*, not the session.
-            // Deleting here would permanently destroy a session (and its
-            // refresh token) that resumes by itself once the authorization
-            // server recovers or the deployment is fixed — an AS blip at the
-            // wrong moment must not force every idle user back through login.
-            Err(e) => {
-                self.diagnose(DiagnosticOperation::Refresh, &e);
-                self.record_refresh(&RefreshResult::FailedUnavailable);
-                LoadedSession::RefreshUnavailable
-            }
-        }
-    }
-
-    /// Tears down a session because of its observed refresh credentials,
-    /// unless another request has replaced them in the meantime.
-    ///
-    /// A stale observation serves the current session while its access token
-    /// is valid, otherwise yielding `RefreshUnavailable`. Both outcomes keep
-    /// the browser cookies: they point at the same record. A storage failure
-    /// leaves the outcome unknown, so the session and cookies are retained and
-    /// only this request fails. The next request re-evaluates the session.
-    async fn teardown_observed(
-        &self,
-        session: &SD::SessionType,
-        headers: &HeaderMap,
-        reason: TeardownReason,
-        result: &RefreshResult,
-    ) -> LoadedSession<SD::SessionType> {
-        match self.session_store.revoke_observed(session).await {
-            Ok(None) => {
-                let clears = self.set_cookies(self.session_store.clear_session_cookies(headers));
-                self.record_refresh(result);
-                self.record_teardown(reason);
-                LoadedSession::Cleared { reason, clears }
-            }
-            Ok(Some(current)) => {
-                // A newer revision can expire while this request waits for
-                // its exchange. Keep it for a later refresh, but do not serve
-                // an expired access token.
-                if SystemTime::now() >= current.token_expiry() {
-                    self.record_refresh(&RefreshResult::FailedUnavailable);
-                    return LoadedSession::RefreshUnavailable;
-                }
-                self.record_refresh(&RefreshResult::Superseded);
-                LoadedSession::Active {
-                    session: current,
-                    set_cookies: SetCookies::default(),
-                }
-            }
-            Err(e) => {
-                self.diagnose(DiagnosticOperation::Revoke, &e);
-                self.record_refresh(&RefreshResult::FailedUnavailable);
-                LoadedSession::RefreshUnavailable
-            }
-        }
-    }
-
-    /// Builds browser clears first, then attempts authoritative revocation.
-    /// A backend failure is reported to the diagnostic handler but cannot
-    /// prevent returning clears for the current browser.
-    async fn terminate_best_effort(
-        &self,
-        session: &SD::SessionType,
-        headers: &HeaderMap,
-    ) -> SetCookies {
-        let clears = self.set_cookies(self.session_store.clear_session_cookies(headers));
-        if let Err(e) = self.session_store.revoke(session).await {
-            self.diagnose(DiagnosticOperation::Revoke, &e);
-        }
-        clears
-    }
-
-    /// Exchanges the refresh token up to [`REFRESH_MAX_ATTEMPTS`] times,
-    /// retrying [`RetryAdvice::Retry`] errors with exponential backoff plus
-    /// jitter ([`refresh_retry_delay`]), extended to any delay the server asked
-    /// for and capped at [`REFRESH_RETRY_MAX_DELAY`]. Errors advising no retry,
-    /// and delays past that cap, return immediately.
-    async fn refresh_with_retry(&self, rt: &RefreshToken) -> Result<TokenResponse, Error> {
-        let refresh_grant = self.grant.to_refresh_grant();
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match refresh_grant
-                .exchange(RefreshGrantParameters::refresh_token(rt.clone()))
-                .await
-            {
-                Ok(tr) => return Ok(tr),
-                Err(e) => {
-                    // Only a transient failure is worth repeating, and only
-                    // within the attempt budget.
-                    let RetryAdvice::Retry { after } = e.retry_advice() else {
-                        return Err(e);
-                    };
-                    if attempt >= REFRESH_MAX_ATTEMPTS {
-                        return Err(e);
-                    }
-                    // Honour a server-supplied delay (`Retry-After`, `slow_down`)
-                    // when it exceeds our own backoff, but never hold the request
-                    // longer than `REFRESH_RETRY_MAX_DELAY`: past that the caller
-                    // is better served by the retryable-failure path, which keeps
-                    // the session and lets the next request try again.
-                    let delay = refresh_retry_delay(attempt).max(after.unwrap_or_default());
-                    if delay > REFRESH_RETRY_MAX_DELAY {
-                        crate::metrics::emit_counter(
-                            "huskarl.session.refresh_retry",
-                            [("outcome", "delay_exceeded")],
-                            self.metrics_name.as_deref(),
-                        );
-                        return Err(e);
-                    }
-                    crate::metrics::emit_counter(
-                        "huskarl.session.refresh_retry",
-                        [("outcome", "scheduled")],
-                        self.metrics_name.as_deref(),
-                    );
-                    sleep(delay).await;
-                }
-            }
+    fn build_error_response(&self, status: StatusCode, message: &str) -> LoginResponse {
+        let rendered = self.error_page.render(status, message);
+        LoginResponse::Rendered {
+            status,
+            headers: vec![
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(rendered.content_type),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            body: rendered.body,
         }
     }
 
@@ -1477,254 +541,16 @@ where
             self.metrics_name.as_deref(),
         );
     }
+}
 
-    /// Terminates a session, returning both the [`SetCookies`] that clear the
-    /// browser and the independent server-side revocation result.
-    ///
-    /// The clears are constructed before revocation and remain available when
-    /// the backend fails. Consume [`TerminateSessionOutcome::into_parts`], append
-    /// the clears to the response, then handle or report the revocation result.
-    pub async fn terminate_session(
-        &self,
-        session: &SD::SessionType,
-        request_headers: &HeaderMap,
-    ) -> TerminateSessionOutcome {
-        let clears = self.set_cookies(self.session_store.clear_session_cookies(request_headers));
-        let revocation = self.session_store.revoke(session).await;
-        TerminateSessionOutcome { clears, revocation }
-    }
-
-    /// Explicitly saves a session (e.g. after the
-    /// application mutated it), returning [`SetCookies`]; unlike the deferred
-    /// [`PendingPersist::commit`]. See [`PendingPersist::commit`] for
-    /// `request_headers`.
-    ///
-    /// Store-backed saves require matching refresh revision, token, and expiry
-    /// (at serialized whole-second precision), preserving the stored expiry
-    /// and committing via CAS. Mismatches return [`SessionErrorKind::Conflict`].
-    /// Within
-    /// that generation, application fields remain last-writer-wins. Cookie
-    /// saves remain last-writer-wins in the browser. For store-backed sessions
-    /// that may be mutated concurrently, prefer
-    /// [`StoreBackedSessionStore::update`](crate::StoreBackedSessionStore::update),
-    /// which merges via compare-and-swap.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError`] if the session store fails to save.
-    pub async fn save_session(
-        &self,
-        session: &SD::SessionType,
-        request_headers: &HeaderMap,
-    ) -> Result<SetCookies, SessionError> {
-        self.session_store
-            .save(session, request_headers)
-            .await
-            .map(|headers| self.set_cookies(headers))
-    }
-
-    /// Renders an error response through the configured [`ErrorPage`].
-    pub fn render_error(&self, status: StatusCode, message: &str) -> LoginResponse {
-        self.build_error_response(status, message)
-    }
-
-    fn build_error_response(&self, status: StatusCode, message: &str) -> LoginResponse {
-        let rendered = self.error_page.render(status, message);
-        LoginResponse::Rendered {
-            status,
-            headers: vec![
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(rendered.content_type),
-                ),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            ],
-            body: rendered.body,
+/// Shared default classification for request-time and deferred-persist failures.
+fn session_error_status(kind: SessionErrorKind) -> StatusCode {
+    match kind {
+        SessionErrorKind::Gone => StatusCode::UNAUTHORIZED,
+        SessionErrorKind::Conflict => StatusCode::CONFLICT,
+        SessionErrorKind::Crypto | SessionErrorKind::Encoding | SessionErrorKind::Store => {
+            StatusCode::INTERNAL_SERVER_ERROR
         }
-    }
-}
-
-// ── Utility functions ─────────────────────────────────────────────────────────
-
-/// Whether a refresh failure is the authorization server's verdict that the
-/// refresh token is no longer valid, as opposed to a failure that says
-/// nothing about it.
-fn rejects_refresh_token(error: &Error) -> bool {
-    error
-        .verdict()
-        .is_some_and(|verdict| *verdict.code() == OAuthErrorCode::InvalidGrant)
-}
-
-/// Maximum number of refresh attempts (initial + retries) before giving up.
-const REFRESH_MAX_ATTEMPTS: u32 = 3;
-
-/// Base delay for the first refresh retry; doubled on each subsequent attempt.
-const REFRESH_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
-
-/// Maximum random jitter added on top of the exponential base.
-const REFRESH_RETRY_JITTER_MAX: Duration = Duration::from_millis(50);
-
-/// Longest a single refresh retry may wait, server-supplied delays included.
-///
-/// The retry happens inside a request the browser is waiting on, so a
-/// `Retry-After` of a minute must not become a minute of latency.
-const REFRESH_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
-
-/// Randomize the proactive refresh threshold independently on each load.
-/// Keep at least three quarters of the configured headroom, without sleeping
-/// or postponing an expired token. A session-wide offset would merely move
-/// the point at which concurrent requests all decide to refresh.
-fn refresh_due(
-    expiry: SystemTime,
-    now: SystemTime,
-    margin: Duration,
-    rng: &mut impl rand::Rng,
-) -> bool {
-    let Ok(remaining) = expiry.duration_since(now) else {
-        return true;
-    };
-    let jitter_window = margin / 4;
-    if remaining <= margin.saturating_sub(jitter_window) {
-        return true;
-    }
-    if remaining > margin {
-        return false;
-    }
-    remaining <= margin.saturating_sub(rng.random_range(Duration::ZERO..=jitter_window))
-}
-
-/// Wait before retry `attempt` (1-indexed): `base * 2^(attempt-1) + jitter`,
-/// jitter uniform in `[0, REFRESH_RETRY_JITTER_MAX)`.
-fn refresh_retry_delay(attempt: u32) -> Duration {
-    let base = REFRESH_RETRY_BASE_DELAY * (1u32 << (attempt - 1).min(16));
-    let jitter_max_ms = u64::try_from(REFRESH_RETRY_JITTER_MAX.as_millis()).unwrap_or(u64::MAX);
-    let jitter_ms = rand::rng().random_range(0..jitter_max_ms);
-    base + Duration::from_millis(jitter_ms)
-}
-
-/// Maximum tolerated clock skew when validating sealed timestamps: a session
-/// or login-state `created_at` further than this ahead of the wall clock is
-/// treated as corrupted and rejected.
-///
-/// Within the tolerance the record is served as-is: a future `created_at`
-/// can only extend the absolute deadline (or the login-state TTL window) by
-/// the skew amount, and [`elapsed_since`] already clamps future timestamps
-/// to zero. The value is sized for real fleet incidents (one node with a
-/// stalled NTP daemon or a paused VM), where records minted on healthy nodes
-/// look future to the lagging one — rejecting them there would destroy valid
-/// sessions fleet-wide.
-const MAX_CLOCK_SKEW: Duration = Duration::from_mins(5);
-
-/// Returns `true` if `timestamp` is more than [`MAX_CLOCK_SKEW`] ahead of `now`.
-fn is_too_far_future(timestamp: SystemTime, now: SystemTime) -> bool {
-    timestamp
-        .duration_since(now)
-        .is_ok_and(|ahead| ahead > MAX_CLOCK_SKEW)
-}
-
-/// `now - earlier`, clamped to zero if `earlier` is in the future (small skew
-/// already filtered by [`is_too_far_future`]).
-fn elapsed_since(earlier: SystemTime, now: SystemTime) -> Duration {
-    now.duration_since(earlier).unwrap_or(Duration::ZERO)
-}
-
-#[cfg(test)]
-mod retry_delay_tests {
-    use std::collections::HashSet;
-
-    use super::{REFRESH_RETRY_BASE_DELAY, REFRESH_RETRY_JITTER_MAX, refresh_retry_delay};
-
-    fn base(attempt: u32) -> std::time::Duration {
-        REFRESH_RETRY_BASE_DELAY * (1u32 << (attempt - 1))
-    }
-
-    #[test]
-    fn delay_stays_within_jitter_window() {
-        for attempt in 1..=3 {
-            let lo = base(attempt);
-            let hi = lo + REFRESH_RETRY_JITTER_MAX;
-            // Sample repeatedly: a single sample could miss a future
-            // off-by-one that only fires near the window edges.
-            for _ in 0..50 {
-                let d = refresh_retry_delay(attempt);
-                assert!(
-                    d >= lo && d < hi,
-                    "attempt {attempt}: delay {d:?} out of [{lo:?}, {hi:?})",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn later_attempts_strictly_outpace_earlier_ones() {
-        // Attempt n+1's minimum (2×base) must exceed attempt n's maximum
-        // (base + jitter_max). Holds as long as jitter_max < base, which the
-        // constants enforce: 50ms < 100ms.
-        assert!(
-            REFRESH_RETRY_JITTER_MAX < REFRESH_RETRY_BASE_DELAY,
-            "jitter must stay below base or successive windows overlap",
-        );
-    }
-
-    #[test]
-    fn jitter_actually_varies_across_calls() {
-        // With a real PRNG, 50 samples should produce many distinct values.
-        // A single value would mean the random source isn't wired up.
-        let samples: HashSet<_> = (0..50).map(|_| refresh_retry_delay(1)).collect();
-        assert!(
-            samples.len() > 5,
-            "expected jitter to vary, got {samples:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod refresh_threshold_tests {
-    use rand::{SeedableRng, rngs::StdRng};
-    use rstest::rstest;
-
-    use super::{Duration, SystemTime, refresh_due};
-
-    #[rstest]
-    #[case::expired(Duration::from_secs(30), -1, true)]
-    #[case::at_expiry(Duration::from_secs(30), 0, true)]
-    #[case::guaranteed_refresh(Duration::from_secs(30), 22_500_000_000, true)]
-    #[case::outside_margin(Duration::from_secs(30), 30_000_000_001, false)]
-    #[case::zero_margin_before_expiry(Duration::ZERO, 1, false)]
-    #[case::zero_margin_at_expiry(Duration::ZERO, 0, true)]
-    #[case::zero_margin_expired(Duration::ZERO, -1, true)]
-    #[case::subnanosecond_window(Duration::from_nanos(3), 3, true)]
-    #[case::tiny_margin_outside(Duration::from_nanos(3), 4, false)]
-    #[case::maximum_margin(Duration::MAX, 1, true)]
-    fn threshold_boundaries(
-        #[case] margin: Duration,
-        #[case] remaining_nanos: i64,
-        #[case] expected: bool,
-    ) {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let remaining = Duration::from_nanos(remaining_nanos.unsigned_abs());
-        let expiry = if remaining_nanos < 0 {
-            now - remaining
-        } else {
-            now + remaining
-        };
-        let mut rng = StdRng::seed_from_u64(42);
-        for _ in 0..100 {
-            assert_eq!(refresh_due(expiry, now, margin, &mut rng), expected);
-        }
-    }
-
-    #[test]
-    fn requests_in_jitter_window_make_different_decisions() {
-        let now = SystemTime::UNIX_EPOCH;
-        let expiry = now + Duration::from_secs(26);
-        let mut rng = StdRng::seed_from_u64(42);
-        let due = (0..100)
-            .filter(|_| refresh_due(expiry, now, Duration::from_secs(30), &mut rng))
-            .count();
-        assert!(
-            due > 0 && due < 100,
-            "requests must not share a fixed threshold"
-        );
+        SessionErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }

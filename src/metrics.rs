@@ -178,6 +178,8 @@ pub(crate) enum LoginCompleteResult {
     StateInvalid,
     /// The token exchange with the authorization server failed.
     TokenExchangeFailed,
+    /// The returned ID token did not satisfy the flow's [`AuthRequirements`](crate::AuthRequirements).
+    RequirementsNotMet,
     /// Session creation in the session store failed.
     SessionCreateFailed,
 }

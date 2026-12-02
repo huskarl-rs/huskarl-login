@@ -10,12 +10,13 @@ use std::{fmt, sync::Arc};
 use http::HeaderValue;
 
 use crate::{
-    ConfigError, RoutePath,
+    ConfigError, RoutePath, Timestamp,
     client::grant::core::TokenResponse,
     completed_login::CompletedLogin,
     core::{
         crypto::seal::AeadSealerUnsealer,
-        platform::{MaybeSend, MaybeSendSync, SystemTime},
+        platform::{MaybeSend, MaybeSendSync},
+        time::{Clock, PlatformClock},
     },
     liveness::LivenessVerdict,
     session_state::Session,
@@ -28,8 +29,11 @@ use crate::{
 /// which must observe or clear it.
 #[derive(Debug, Clone)]
 pub struct SessionPolicy {
+    clock: Arc<dyn Clock>,
     secure: bool,
-    max_lifetime: Option<std::time::Duration>,
+    max_lifetime: std::time::Duration,
+    upstream_default_lifetime: Option<std::time::Duration>,
+    retain_id_token: bool,
     metrics_name: Option<String>,
     browser_callback_path: RoutePath,
     browser_logout_path: Option<RoutePath>,
@@ -92,15 +96,21 @@ impl InvalidSessionReason {
 impl SessionPolicy {
     #[builder]
     pub(crate) fn new(
+        #[builder(default = Arc::new(PlatformClock) as Arc<dyn Clock>)] clock: Arc<dyn Clock>,
         secure: bool,
-        max_lifetime: Option<std::time::Duration>,
+        max_lifetime: std::time::Duration,
+        upstream_default_lifetime: Option<std::time::Duration>,
+        #[builder(default)] retain_id_token: bool,
         metrics_name: Option<&str>,
         browser_callback_path: RoutePath,
         browser_logout_path: Option<RoutePath>,
     ) -> Self {
         Self {
+            clock,
             secure,
             max_lifetime,
+            upstream_default_lifetime,
+            retain_id_token,
             metrics_name: metrics_name.map(str::to_owned),
             browser_callback_path,
             browser_logout_path,
@@ -111,8 +121,20 @@ impl SessionPolicy {
         self.secure
     }
 
-    pub(crate) fn max_lifetime(&self) -> Option<std::time::Duration> {
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
+    pub(crate) fn max_lifetime(&self) -> std::time::Duration {
         self.max_lifetime
+    }
+
+    pub(crate) fn upstream_default_lifetime(&self) -> Option<std::time::Duration> {
+        self.upstream_default_lifetime
+    }
+
+    pub(crate) fn retain_id_token(&self) -> bool {
+        self.retain_id_token
     }
 
     pub(crate) fn metrics_name(&self) -> Option<&str> {
@@ -314,11 +336,13 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
     /// Stamp the engine-derived session policy onto this driver. Called once
     /// at engine construction, so the values cannot drift from the config:
     /// `secure` (from the `base_url` scheme) fixes `__Host-`/`__Secure-`
-    /// naming and the `Secure` attribute; `max_lifetime` (the
-    /// [`SessionLifetime::Bounded`](crate::SessionLifetime) cap, `None` when
-    /// delegated) clamps the cookie `Max-Age`, so no session cookie outlives
-    /// the session cap; `metrics_name` becomes the `name` label on every
-    /// counter the driver emits (`None` uses the empty string).
+    /// naming and the `Secure` attribute; `max_lifetime` clamps the cookie
+    /// `Max-Age` and freezes `expire_at`; `upstream_default_lifetime` enables
+    /// upstream token capture; `retain_id_token` retains the raw ID token for
+    /// logout hints;
+    /// `metrics_name` becomes the `name` label on every counter
+    /// the driver emits (`None` uses the empty string). The driver inherits the
+    /// grant's clock for session creation and remaining cookie lifetimes.
     ///
     /// # Errors
     ///
@@ -333,15 +357,13 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
     /// Create and persist a new session from a completed login, returning it
     /// with the `Set-Cookie` values for the callback response.
     ///
-    /// `default_lifetime` is the assumed access-token lifetime when the token
-    /// response omits `expires_in`. `headers` carries request cookies so the
-    /// driver can clean up what the new login supersedes: cookie stores clear
-    /// stale session chunks, store-backed stores delete the record a
-    /// still-valid pointer cookie references.
+    /// `headers` carries request cookies so the driver can clean up what the
+    /// new login supersedes: cookie stores clear stale session chunks,
+    /// store-backed stores delete the record a still-valid pointer cookie
+    /// references.
     fn create(
         &self,
         completed: CompletedLogin,
-        default_lifetime: std::time::Duration,
         headers: &http::HeaderMap,
     ) -> impl Future<Output = Result<(Self::SessionType, Vec<HeaderValue>), SessionError>> + MaybeSend;
 
@@ -383,14 +405,13 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
         headers: &http::HeaderMap,
     ) -> impl Future<Output = Result<Vec<HeaderValue>, SessionError>> + MaybeSend;
 
-    /// Apply a token-refresh response to `session` (via
-    /// [`Session::apply_refresh`]) and persist the result, returning any
-    /// `Set-Cookie` header values.
+    /// Apply a token-refresh response to `session` and persist the result,
+    /// returning any `Set-Cookie` header values.
     ///
-    /// The default implementation mutates `session` and calls
-    /// [`save`](Self::save) — correct for cookie sessions, which are inherently
-    /// last-writer-wins in the browser. [`StoreBackedSessionStore`] overrides
-    /// this to commit the refresh as a replayable mutation through
+    /// The default implementation mutates `session`'s embedded [`SessionState`]
+    /// and calls [`save`](Self::save) — correct for cookie sessions, which are
+    /// inherently last-writer-wins in the browser. [`StoreBackedSessionStore`]
+    /// overrides this to commit the refresh as a replayable mutation through
     /// compare-and-swap, so a concurrent
     /// [`update`](crate::StoreBackedSessionStore::update) is merged rather than
     /// silently overwritten; on success `session` is replaced with the
@@ -405,6 +426,7 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
     /// [`LoadedSession::ActivePending`](crate::engine::LoadedSession::ActivePending)).
     ///
     /// [`StoreBackedSessionStore`]: crate::StoreBackedSessionStore
+    /// [`SessionState`]: crate::SessionState
     fn apply_refresh_and_save(
         &self,
         session: &mut Self::SessionType,
@@ -414,7 +436,9 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
         headers: &http::HeaderMap,
     ) -> impl Future<Output = Result<Vec<HeaderValue>, SessionError>> + MaybeSend {
         async move {
-            session.apply_refresh(token_response, default_lifetime);
+            let mut state = session.state().clone();
+            state.apply_refresh(token_response, default_lifetime);
+            session.set_state(state);
             self.save(session, headers).await
         }
     }
@@ -423,13 +447,13 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
     ///
     /// Server-side only; defaults to [`LivenessVerdict::Untracked`]. Stores with
     /// a [`LivenessStore`](crate::LivenessStore) override this, failing open.
-    /// `expire_at` is the session's absolute deadline, if any.
+    /// `expire_at` is the session's effective absolute deadline.
     fn check_liveness(
         &self,
         _session: &Self::SessionType,
-        _now: SystemTime,
+        _now: Timestamp,
         _record_activity: bool,
-        _expire_at: Option<SystemTime>,
+        _expire_at: Timestamp,
     ) -> impl Future<Output = Result<LivenessVerdict, SessionError>> + MaybeSend {
         async { Ok(LivenessVerdict::Untracked) }
     }

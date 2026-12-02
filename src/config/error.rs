@@ -2,13 +2,20 @@
 
 use snafu::Snafu;
 
-use super::{LoginConfig, LogoutConfig};
+use super::AuthRequirementsError;
 
-/// Configuration errors from building a [`LoginConfig`], [`LogoutConfig`], or
+/// Configuration errors from building a [`LoginConfig`](super::LoginConfig),
+/// [`LogoutConfig`](super::LogoutConfig), or
 /// [`LoginEngine`](crate::engine::LoginEngine).
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// The baseline authentication requirements cannot be satisfied.
+    #[snafu(display("invalid authentication requirements: {source}"))]
+    InvalidAuthRequirements {
+        /// Why the requirements cannot be satisfied.
+        source: AuthRequirementsError,
+    },
     /// The `callback_path` is invalid.
     #[snafu(display("invalid callback_path {path:?}: {reason}"))]
     InvalidCallbackPath {
@@ -89,4 +96,3 @@ pub enum ConfigError {
         reason: &'static str,
     },
 }
-

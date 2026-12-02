@@ -353,7 +353,7 @@ mod mapping_tests {
             .callback_path("/edge/callback")
             .strip_prefix("/edge/")
             .scope(vec![])
-            .session_lifetime(crate::SessionLifetime::DelegatedToAuthorizationServer)
+            .max_lifetime(std::time::Duration::from_hours(8))
             .build()
             .unwrap();
         let base = "https://app.example/gateway".parse().unwrap();

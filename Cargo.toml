@@ -11,6 +11,9 @@ keywords = ["oauth2", "oidc", "security", "authentication", "login"]
 categories = ["authentication"]
 readme = "README.md"
 
+# Keep this crate standalone when checked out beside the upstream workspace.
+[workspace]
+
 [package.metadata.docs.rs]
 all-features = true
 # Keep the docs.rs-only nightly cfg private to this crate so it cannot activate
@@ -30,14 +33,15 @@ bon = { version = "3.9", features = ["experimental-generics-setters"] }
 bytes = "1"
 ciborium = "0.2"
 http = { version = "1", default-features = false }
-huskarl = { version = "0.11", default-features = false }
-# The URL mapping API re-exported by huskarl requires core 0.10.3.
-huskarl-core = { version = "0.10.3", default-features = false }
+# Use the sibling checkout while its Jiff 1 migration awaits release.
+huskarl = { version = "0.11.11", default-features = false }
+huskarl-core = { version = "0.10.11", default-features = false }
+jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 metrics = { version = "0.24", default-features = false, optional = true }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 serde_html_form = "0.4"
-serde_json = { version = "1", default-features = false }
 snafu = { version = "0.9", default-features = false, features = ["rust_1_81", "std"] }
 strum = { version = "0.28", default-features = false, features = ["derive"] }
 uuid = { version = "1", features = ["v7", "serde"] }
@@ -47,11 +51,8 @@ uuid = { version = "1", features = ["v7", "serde", "js"] }
 
 [dev-dependencies]
 metrics = { version = "0.24", default-features = false }
-huskarl-reqwest = { version = "0.9", features = ["rustls-tls"] }
-hex = "0.4"
-huskarl-crypto-native = { version = "0.11" }
+huskarl-reqwest = { version = "0.9.4", features = ["rustls-tls"] }
+huskarl-crypto-native = { version = "0.11.4" }
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
-rand = "0.10"
 rstest = "0.28"
 tokio = { version = "1", features = ["full"] }
-url = "2"

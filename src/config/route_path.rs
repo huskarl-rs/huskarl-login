@@ -148,4 +148,3 @@ impl PartialEq<&str> for RoutePath {
         self.0 == *other
     }
 }
-

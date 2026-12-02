@@ -7,7 +7,7 @@ async fn callback_expired_login_state_returns_400_and_clears_cookie() {
     let e = engine(MockSessionStore::empty()).await;
     let state = "expiredstate";
     // Default login_state_ttl is 10 minutes; this flow started 11 minutes ago.
-    let created_at = SystemTime::now() - Duration::from_mins(11);
+    let created_at = Timestamp::now() - Duration::from_mins(11);
     let value = seal_login_cookie_at(state, "https://app.example.com/a", created_at).await;
     let h = headers_with_login_cookie(state, &value);
     let uri = format!("/callback?code=abc&state={state}").parse().unwrap();
@@ -34,7 +34,7 @@ async fn callback_far_future_login_state_returns_400_and_clears_cookie() {
     // the session teardown path.
     let e = engine(MockSessionStore::empty()).await;
     let state = "futurestate";
-    let created_at = SystemTime::now() + Duration::from_mins(10);
+    let created_at = Timestamp::now() + Duration::from_mins(10);
     let value = seal_login_cookie_at(state, "https://app.example.com/a", created_at).await;
     let h = headers_with_login_cookie(state, &value);
     let uri = format!("/callback?code=abc&state={state}").parse().unwrap();
@@ -380,9 +380,9 @@ async fn callback_without_state_cookie_and_expired_session_returns_400() {
     // An expired session can't vouch for the user — the fallback must not
     // rescue it; the 400 (and a fresh login) is correct.
     let session = session_with(
-        SystemTime::now() - Duration::from_mins(5),
+        Timestamp::now() - Duration::from_mins(5),
         None,
-        SystemTime::now() - Duration::from_hours(1),
+        Timestamp::now() - Duration::from_hours(1),
     );
     let e = engine(MockSessionStore::with_session(session)).await;
     let uri = "/callback?code=authcode&state=mystate".parse().unwrap();
@@ -391,4 +391,51 @@ async fn callback_without_state_cookie_and_expired_session_returns_400() {
         .await
         .expect("callback handled");
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn callback_failing_auth_requirements_returns_403_and_clears_cookie() {
+    // Seal a flow that requested strong `acr_values` and `max_age`. TokenHttp
+    // returns no ID token claims, so the callback must fail closed with 403
+    // and clear the login-state cookie rather than creating a session or
+    // redirecting back to the route in a loop.
+    let e = LoginEngine::builder()
+        .config(login_only_config())
+        .grant(test_grant(TokenHttp).await)
+        .session_store(MockSessionStore::empty())
+        .sealer(test_sealer().await)
+        .build()
+        .unwrap();
+
+    let state = "stepupstate";
+    let reqs = crate::AuthRequirements::builder()
+        .acr_values(vec!["phr".to_owned()])
+        .max_age(Duration::from_mins(5))
+        .build();
+    let sealer = AeadV1Sealer::new(test_cipher().await);
+    let cookie = super::super::LoginStateCookie {
+        original_url: "https://app.example.com/admin".to_owned(),
+        pending_state: test_pending_state(state),
+        created_at: Timestamp::now(),
+        auth_requirements: Some(reqs),
+    };
+    let payload = crate::cookie::encode_payload(&cookie).unwrap();
+    let output = sealer
+        .seal(&payload, &super::super::login_state_aad(state))
+        .await
+        .unwrap();
+    let encoded = URL_SAFE_NO_PAD.encode(&output.bundle);
+
+    let h = headers_with_login_cookie(state, &encoded);
+    let uri = format!("/callback?code=authcode&state={state}")
+        .parse()
+        .unwrap();
+    let r = e
+        .try_handle_login_route(&Method::GET, &h, &uri)
+        .await
+        .expect("callback handled");
+
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(cookie_is_cleared(&r, &login_cookie_name(state)));
+    assert!(!e.session_store.save_called());
 }

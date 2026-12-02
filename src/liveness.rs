@@ -8,8 +8,9 @@
 use uuid::Uuid;
 
 use crate::{
+    Timestamp,
     config::ConfigError,
-    core::platform::{Duration, MaybeSendBoxFuture, MaybeSendSync, SystemTime},
+    core::platform::{Duration, MaybeSendBoxFuture, MaybeSendSync},
     session::SessionError,
 };
 
@@ -37,18 +38,18 @@ pub trait LivenessStore: MaybeSendSync {
     fn last_active(
         &self,
         key: Uuid,
-    ) -> MaybeSendBoxFuture<'_, Result<Option<SystemTime>, SessionError>>;
+    ) -> MaybeSendBoxFuture<'_, Result<Option<Timestamp>, SessionError>>;
 
     /// Records activity for `key` at `now`. Apply `deadline` as the entry's
-    /// absolute TTL (`None` applies none). Concurrent or delayed writes must
+    /// absolute TTL. Concurrent or delayed writes must
     /// never move the stored activity time backwards or shorten retention.
     /// Apply that comparison atomically across replicas. The driver throttles
     /// touches; the backend need not debounce them.
     fn touch(
         &self,
         key: Uuid,
-        now: SystemTime,
-        deadline: Option<SystemTime>,
+        now: Timestamp,
+        deadline: Timestamp,
     ) -> MaybeSendBoxFuture<'_, Result<(), SessionError>>;
 
     /// Removes the liveness entry for `key` (called when a session is deleted).
@@ -61,8 +62,9 @@ pub trait LivenessStore: MaybeSendSync {
 #[non_exhaustive]
 pub struct LivenessConfig {
     /// Inactivity duration after which the engine expires the session. Defaults to
-    /// [`DEFAULT_IDLE_TIMEOUT`]. Also the activity window from which the
-    /// driver derives external-store record deadlines.
+    /// [`DEFAULT_IDLE_TIMEOUT`]. Both external-store record retention and
+    /// liveness-entry retention are bounded by the session's effective absolute
+    /// deadline (`min(session.expire_at(), created_at + max_lifetime)`).
     pub idle_timeout: Duration,
 
     /// Minimum interval between liveness writes for an active session. Must be
@@ -144,11 +146,11 @@ impl LivenessConfig {
     /// against the current time. `None` and future (clock-skewed) values are
     /// treated as active.
     #[must_use]
-    pub fn verdict(&self, last_active: Option<SystemTime>, now: SystemTime) -> LivenessVerdict {
+    pub fn verdict(&self, last_active: Option<Timestamp>, now: Timestamp) -> LivenessVerdict {
         let Some(last_active) = last_active else {
             return LivenessVerdict::Active;
         };
-        let idle = now.duration_since(last_active).unwrap_or(Duration::ZERO);
+        let idle = crate::time::elapsed_since(last_active, now);
         if idle > self.idle_timeout {
             LivenessVerdict::Expired
         } else {
@@ -175,13 +177,13 @@ mod tests {
 
     #[test]
     fn missing_entry_is_fail_open_active() {
-        let now = SystemTime::UNIX_EPOCH + DAY;
+        let now = Timestamp::UNIX_EPOCH + DAY;
         assert_eq!(config(HOUR).verdict(None, now), LivenessVerdict::Active);
     }
 
     #[test]
     fn recent_activity_is_active() {
-        let now = SystemTime::UNIX_EPOCH + DAY;
+        let now = Timestamp::UNIX_EPOCH + DAY;
         let last_active = now - Duration::from_secs(60);
         assert_eq!(
             config(HOUR).verdict(Some(last_active), now),
@@ -191,7 +193,7 @@ mod tests {
 
     #[test]
     fn idle_past_timeout_expires() {
-        let now = SystemTime::UNIX_EPOCH + DAY;
+        let now = Timestamp::UNIX_EPOCH + DAY;
         let last_active = now - (HOUR + Duration::from_secs(1));
         assert_eq!(
             config(HOUR).verdict(Some(last_active), now),
@@ -201,7 +203,7 @@ mod tests {
 
     #[test]
     fn future_last_active_is_active_not_expired() {
-        let now = SystemTime::UNIX_EPOCH + DAY;
+        let now = Timestamp::UNIX_EPOCH + DAY;
         let last_active = now + HOUR; // clock skew into the future
         assert_eq!(
             config(HOUR).verdict(Some(last_active), now),
@@ -216,9 +218,9 @@ mod tests {
         assert_eq!(config.touch_min_interval, HOUR);
 
         // The default is a real bound, not a tracking-only mode.
-        let now = SystemTime::UNIX_EPOCH + DAY * 40;
+        let now = Timestamp::UNIX_EPOCH + DAY * 40;
         assert_eq!(
-            config.verdict(Some(SystemTime::UNIX_EPOCH), now),
+            config.verdict(Some(Timestamp::UNIX_EPOCH), now),
             LivenessVerdict::Expired
         );
     }

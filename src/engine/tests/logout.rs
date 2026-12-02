@@ -98,7 +98,7 @@ async fn logout_redirects_to_configured_post_logout_uri() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .logout(
             LogoutConfig::builder()
                 .path("/logout")
@@ -130,7 +130,7 @@ async fn logout_end_session_url_includes_client_id_without_id_token() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .logout(
             LogoutConfig::builder()
                 .path("/logout")
@@ -167,7 +167,7 @@ async fn post_logout_redirect_uri_is_sent_exactly_not_normalized() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .logout(
             LogoutConfig::builder()
                 .path("/logout")

@@ -106,9 +106,8 @@ where
         let id_token_hint = loaded_session
             .and_then(|s| s.id_token())
             .map(crate::client::token::IdToken::token);
-        // Always send client_id: the built-in sessions don't store the
-        // id_token, so without it the OP can't identify the RP and will drop
-        // post_logout_redirect_uri (OIDC RP-Initiated Logout 1.0 §2).
+        // Always send client_id so the OP can identify the RP even when no
+        // ID token was retained (OIDC RP-Initiated Logout 1.0 §2).
         let client_id = Some(self.grant.client_id());
         build_end_session_url(
             endpoint.as_uri(),

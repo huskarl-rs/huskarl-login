@@ -34,16 +34,13 @@ async fn restored_store_pointer_after_logout_is_unauthenticated_and_cleared() {
     // Match the policy the HTTPS engine will stamp so the captured cookie has
     // the same name and attributes as the subsequent clear.
     store
-        .apply_session_policy(&test_session_policy(None))
+        .apply_session_policy(&test_session_policy(Duration::from_hours(8)))
         .unwrap();
 
     let completed = CompletedLogin::builder()
         .token_response(token_response_fixture())
         .build();
-    let (session, set_cookies) = store
-        .create(completed, Duration::from_hours(1), &HeaderMap::new())
-        .await
-        .unwrap();
+    let (session, set_cookies) = store.create(completed, &HeaderMap::new()).await.unwrap();
     let request_headers = request_cookies(&set_cookies);
     assert!(
         request_headers.contains_key(http::header::COOKIE),
@@ -106,14 +103,14 @@ async fn active_verdict_yields_active() {
 #[tokio::test]
 async fn max_lifetime_expired_clears_session() {
     let session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
         None,
-        SystemTime::now() - Duration::from_secs(7201),
+        Timestamp::now() - Duration::from_secs(7201),
     );
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::Bounded(Duration::from_hours(1)))
+        .max_lifetime(Duration::from_hours(1))
         .build()
         .unwrap();
     let e = engine_with_config(MockSessionStore::with_session(session), config).await;
@@ -129,17 +126,13 @@ async fn frozen_expire_at_is_enforced_over_a_raised_lifetime() {
     // that hour has passed. The config has since been raised to 24h — but the
     // session's cookies and store records were stamped with the old deadline,
     // so the engine honors the frozen (tighter) one and tears down.
-    let created_at = SystemTime::now() - Duration::from_secs(7200);
-    let mut session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
-        None,
-        created_at,
-    );
-    session.state.expire_at = Some(created_at + Duration::from_hours(1));
+    let created_at = Timestamp::now() - Duration::from_secs(7200);
+    let mut session = session_with(Timestamp::now() + Duration::from_hours(1), None, created_at);
+    session.state.expire_at = created_at + Duration::from_hours(1);
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::Bounded(Duration::from_hours(24)))
+        .max_lifetime(Duration::from_hours(24))
         .build()
         .unwrap();
     let e = engine_with_config(MockSessionStore::with_session(session), config).await;
@@ -152,17 +145,13 @@ async fn frozen_expire_at_is_enforced_over_a_raised_lifetime() {
 async fn lowered_lifetime_applies_to_sessions_with_a_longer_frozen_deadline() {
     // Tightening is the security direction: the live config wins over a
     // frozen deadline that would keep the session alive for another day.
-    let created_at = SystemTime::now() - Duration::from_secs(7200);
-    let mut session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
-        None,
-        created_at,
-    );
-    session.state.expire_at = Some(created_at + Duration::from_hours(48));
+    let created_at = Timestamp::now() - Duration::from_secs(7200);
+    let mut session = session_with(Timestamp::now() + Duration::from_hours(1), None, created_at);
+    session.state.expire_at = created_at + Duration::from_hours(48);
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::Bounded(Duration::from_hours(1)))
+        .max_lifetime(Duration::from_hours(1))
         .build()
         .unwrap();
     let e = engine_with_config(MockSessionStore::with_session(session), config).await;
@@ -172,20 +161,155 @@ async fn lowered_lifetime_applies_to_sessions_with_a_longer_frozen_deadline() {
 }
 
 #[tokio::test]
-async fn frozen_expire_at_is_enforced_under_a_delegated_config() {
-    // Switching the config to delegated does not resurrect sessions created
-    // under a bounded lifetime — their frozen deadline still applies.
-    let created_at = SystemTime::now() - Duration::from_secs(7200);
-    let mut session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
-        None,
-        created_at,
+async fn login_only_session_stays_active_without_upstream_tokens_or_refresh() {
+    let now = Timestamp::now();
+    let session = MockSession {
+        state: crate::SessionState::builder()
+            .sub("user-1")
+            .acr("aal1")
+            .auth_time(now)
+            .created_at(now)
+            .expire_at(now + Duration::from_hours(8))
+            .build(),
+    };
+    let e = engine_with_config(MockSessionStore::with_session(session), login_only_config()).await;
+    let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
+    let (active, cookies) = expect_active(loaded);
+    assert!(active.upstream_tokens().is_none());
+    assert_eq!(cookies, [] as [HeaderValue; 0]);
+    assert!(!e.session_store.save_called());
+    assert!(!e.session_store.revoke_called());
+}
+
+#[tokio::test]
+async fn step_up_required_leaves_existing_session_intact() {
+    let now = Timestamp::now();
+    let session = MockSession {
+        state: crate::SessionState::builder()
+            .sub("user-1")
+            .acr("aal1")
+            .auth_time(now - Duration::from_mins(30))
+            .created_at(now - Duration::from_mins(30))
+            .expire_at(now + Duration::from_hours(8))
+            .build(),
+    };
+    let e = engine_with_config(MockSessionStore::with_session(session), login_only_config()).await;
+    let strict = crate::AuthRequirements::builder()
+        .acr_values(vec!["phr".to_owned()])
+        .max_age(Duration::from_mins(10))
+        .build();
+
+    let loaded = e
+        .load_session_with(&HeaderMap::new(), &strict)
+        .await
+        .unwrap();
+    assert!(loaded.session().is_none());
+    let LoadedSession::StepUpRequired { challenge } = loaded else {
+        panic!("expected a step-up challenge");
+    };
+    assert_eq!(challenge.requirements(), &strict);
+    assert_eq!(challenge.session().acr(), Some("aal1"));
+    assert_eq!(challenge.into_session().sub(), Some("user-1"));
+    assert!(!e.session_store.save_called());
+    assert!(!e.session_store.revoke_called());
+}
+
+#[tokio::test]
+async fn load_session_with_preserves_baseline_acr_when_route_only_adds_max_age() {
+    let now = Timestamp::now();
+    // Fresh auth_time (satisfies route max_age), but wrong acr (violates baseline).
+    let session = MockSession {
+        state: crate::SessionState::builder()
+            .sub("user-1")
+            .acr("aal1")
+            .auth_time(now)
+            .created_at(now)
+            .expire_at(now + Duration::from_hours(8))
+            .build(),
+    };
+    let config = LoginConfig::builder()
+        .callback_path("/callback")
+        .scope(vec![])
+        .max_lifetime(Duration::from_hours(8))
+        .auth_requirements(
+            crate::AuthRequirements::builder()
+                .acr_values(vec!["aal2".to_owned()])
+                .build(),
+        )
+        .build()
+        .unwrap();
+    let e = engine_with_config(MockSessionStore::with_session(session), config).await;
+    let route_reqs = crate::AuthRequirements::builder()
+        .max_age(Duration::from_mins(5))
+        .build();
+
+    let loaded = e
+        .load_session_with(&HeaderMap::new(), &route_reqs)
+        .await
+        .unwrap();
+    let LoadedSession::StepUpRequired { challenge } = loaded else {
+        panic!("expected a step-up challenge");
+    };
+    assert_eq!(
+        challenge.requirements(),
+        &crate::AuthRequirements::builder()
+            .acr_values(vec!["aal2".to_owned()])
+            .max_age(Duration::from_mins(5))
+            .build()
     );
-    session.state.expire_at = Some(created_at + Duration::from_hours(1));
-    let e = engine(MockSessionStore::with_session(session)).await; // delegated config
+}
+
+#[tokio::test]
+async fn load_session_tolerates_idp_auth_time_slightly_in_the_future() {
+    // Regression test: an IdP clock 3s ahead passes callback verification and
+    // must also pass the immediate post-callback load_session instead of
+    // looping into StepUpRequired.
+    let now = Timestamp::now();
+    let session = MockSession {
+        state: crate::SessionState::builder()
+            .sub("user-1")
+            .acr("phr")
+            .auth_time(now + Duration::from_secs(3))
+            .created_at(now)
+            .expire_at(now + Duration::from_hours(8))
+            .build(),
+    };
+    let reqs = crate::AuthRequirements::builder()
+        .acr_values(vec!["phr".to_owned()])
+        .max_age(Duration::from_mins(15))
+        .build();
+    let config = LoginConfig::builder()
+        .callback_path("/callback")
+        .scope(vec![])
+        .max_lifetime(Duration::from_hours(8))
+        .auth_requirements(reqs)
+        .build()
+        .unwrap();
+    let e = engine_with_config(MockSessionStore::with_session(session), config).await;
+
+    let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
+    let (active, cookies) = expect_active(loaded);
+    assert_eq!(active.acr(), Some("phr"));
+    assert_eq!(cookies, [] as [HeaderValue; 0]);
+}
+
+#[tokio::test]
+async fn missing_upstream_tokens_tears_down_with_missing_upstream_tokens_reason() {
+    let now = Timestamp::now();
+    // Session minted in login-only mode (no upstream_tokens), then loaded by
+    // an engine configured with upstream_tokens enabled.
+    let session = MockSession {
+        state: crate::SessionState::builder()
+            .sub("user-1")
+            .created_at(now)
+            .expire_at(now + Duration::from_hours(8))
+            .build(),
+    };
+    let e = engine(MockSessionStore::with_session(session)).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let (reason, _) = expect_cleared(loaded);
-    assert_eq!(reason, TeardownReason::MaxLifetime);
+    assert_eq!(reason, TeardownReason::MissingUpstreamTokens);
+    assert!(e.session_store.revoke_called());
 }
 
 #[tokio::test]
@@ -245,7 +369,7 @@ async fn activity_policy_navigations_only_excludes_same_origin_fetch() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .activity_policy(ActivityPolicy::NavigationsOnly)
         .build()
         .unwrap();
@@ -284,9 +408,9 @@ async fn load_session_store_error_bubbles_up() {
 async fn small_future_skew_is_tolerated() {
     // created_at 10s in the future — within MAX_CLOCK_SKEW.
     let session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
         None,
-        SystemTime::now() + Duration::from_secs(10),
+        Timestamp::now() + Duration::from_secs(10),
     );
     let e = engine(MockSessionStore::with_session(session)).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
@@ -298,9 +422,9 @@ async fn small_future_skew_is_tolerated() {
 async fn future_created_at_clears_session() {
     // created_at 1 hour in the future — well past MAX_CLOCK_SKEW.
     let session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
         None,
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
     );
     let store = MockSessionStore::with_session(session);
     let e = engine(store).await;
@@ -318,9 +442,9 @@ async fn skew_just_under_limit_is_tolerated() {
     // few seconds, where `small_future_skew_is_tolerated` (10s) only proves
     // it is somewhere above 10s.
     let session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
         None,
-        SystemTime::now() + Duration::from_secs(4 * 60 + 55),
+        Timestamp::now() + Duration::from_secs(4 * 60 + 55),
     );
     let e = engine(MockSessionStore::with_session(session)).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
@@ -333,9 +457,9 @@ async fn skew_just_over_limit_clears_session() {
     // created_at 5m10s in the future — just past MAX_CLOCK_SKEW (5min), so
     // the session is treated as clock-skew corrupted and cleared.
     let session = session_with(
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
         None,
-        SystemTime::now() + Duration::from_secs(5 * 60 + 10),
+        Timestamp::now() + Duration::from_secs(5 * 60 + 10),
     );
     let e = engine(MockSessionStore::with_session(session)).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
@@ -375,7 +499,7 @@ impl crate::ExternalSessionStore for ClassifiedFailureStore {
     async fn insert(
         &self,
         session: &PersistedSessionState,
-        deadline: SystemTime,
+        deadline: Timestamp,
     ) -> Result<(), SessionError> {
         self.check(BackendOperation::Insert)?;
         self.inner.insert(session, deadline).await
@@ -390,7 +514,7 @@ impl crate::ExternalSessionStore for ClassifiedFailureStore {
         &self,
         session: &PersistedSessionState,
         expected: u64,
-        deadline: SystemTime,
+        deadline: Timestamp,
     ) -> Result<crate::SaveOutcome, SessionError> {
         self.check(BackendOperation::Save)?;
         self.inner
@@ -442,7 +566,7 @@ async fn backend_errors_preserve_classification_and_source(
     };
     let (session, cookies) = engine
         .session_store()
-        .create(completed(), Duration::from_hours(1), &HeaderMap::new())
+        .create(completed(), &HeaderMap::new())
         .await
         .unwrap();
     let headers = request_cookies(&cookies);
@@ -450,7 +574,7 @@ async fn backend_errors_preserve_classification_and_source(
     let error = match operation {
         BackendOperation::Insert => engine
             .session_store()
-            .create(completed(), Duration::from_hours(1), &headers)
+            .create(completed(), &headers)
             .await
             .err()
             .unwrap(),

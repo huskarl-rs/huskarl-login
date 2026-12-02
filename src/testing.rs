@@ -15,8 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     ExternalSessionStore, LoadOutcome, PersistedSession, SaveOutcome, Session, SessionError,
-    SessionErrorKind,
-    core::platform::{MaybeSendSync, SystemTime},
+    SessionErrorKind, Timestamp, core::platform::MaybeSendSync,
 };
 
 /// Invocation counts observed by an [`InMemoryExternalSessionStore`].
@@ -139,7 +138,7 @@ where
     type SessionType = S;
     type Version = u64;
 
-    async fn insert(&self, session: &S, _: SystemTime) -> Result<(), SessionError> {
+    async fn insert(&self, session: &S, _: Timestamp) -> Result<(), SessionError> {
         let mut state = self.state();
         state.calls.inserts += 1;
         if self.fail_inserts.load(Ordering::Relaxed) {
@@ -164,7 +163,7 @@ where
         &self,
         session: &S,
         expected: u64,
-        _: SystemTime,
+        _: Timestamp,
     ) -> Result<SaveOutcome, SessionError> {
         let mut state = self.state();
         state.calls.compare_and_swaps += 1;

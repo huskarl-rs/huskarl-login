@@ -299,7 +299,7 @@ impl CookieSealer {
     }
 
     /// Clamps the cookie `Max-Age` to `limit` (the deployment's
-    /// `SessionLifetime::Bounded` cap), so the browser discards the cookie
+    /// `LoginConfig::max_lifetime` cap), so the browser discards the cookie
     /// once the session can no longer be valid. Only ever lowers the
     /// configured value; a
     /// shorter configured `max_age` is kept. `Max-Age` counts from each
@@ -323,9 +323,7 @@ impl CookieSealer {
     pub(crate) fn apply_session_policy(&mut self, policy: &SessionPolicy) {
         self.apply_secure(policy.secure());
         self.metrics_name = policy.metrics_name().map(str::to_owned);
-        if let Some(max_lifetime) = policy.max_lifetime() {
-            self.clamp_max_age(max_lifetime);
-        }
+        self.clamp_max_age(policy.max_lifetime());
     }
 
     /// Browser path scope configured for this cookie.

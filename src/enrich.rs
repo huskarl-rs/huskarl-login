@@ -41,9 +41,6 @@ use crate::{
 /// (`Box<dyn SessionEnricher<Seed, S>>`); write the `build_session` body as
 /// `Box::pin(async move { ... })`.
 ///
-/// To update token-derived fields during refresh, implement
-/// [`Session::apply_refresh`](crate::Session::apply_refresh).
-///
 /// # Example
 ///
 /// This named enricher builds a cookie session from an ID-token claim. An

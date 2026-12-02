@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn valid_token_within_refresh_margin_without_refresh_token_stays_active() {
     // A short-lived token starts inside the default 30-second refresh margin.
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let expiry = now + Duration::from_secs(20);
     let session = session_with(expiry, None, now);
     let (e, calls) = engine_with_failing_refresh(false, session).await;
@@ -11,8 +11,8 @@ async fn valid_token_within_refresh_margin_without_refresh_token_stays_active() 
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let (session, set_cookies) = expect_active(loaded);
 
-    assert_eq!(session.token_expiry(), expiry);
-    assert!(session.refresh_token().is_none());
+    assert_eq!(session.upstream_tokens().unwrap().token_expiry, expiry);
+    assert!(session.upstream_tokens().unwrap().refresh_token.is_none());
     assert_eq!(set_cookies, [] as [HeaderValue; 0]);
     assert!(!e.session_store.revoke_called());
     assert!(!e.session_store.save_called());
@@ -22,9 +22,9 @@ async fn valid_token_within_refresh_margin_without_refresh_token_stays_active() 
 #[tokio::test]
 async fn token_expired_no_refresh_token_clears_session() {
     let session = session_with(
-        SystemTime::now() - Duration::from_mins(1),
+        Timestamp::now() - Duration::from_mins(1),
         None,
-        SystemTime::now(),
+        Timestamp::now(),
     );
     let store = MockSessionStore::with_session(session);
     let e = engine(store).await;
@@ -38,9 +38,9 @@ async fn token_expired_no_refresh_token_clears_session() {
 async fn token_expired_refresh_fails_clears_session() {
     use crate::core::secrets::SecretString;
     let session = session_with(
-        SystemTime::now() - Duration::from_mins(1),
+        Timestamp::now() - Duration::from_mins(1),
         Some(RefreshToken::new(SecretString::new("test_refresh"), None)),
-        SystemTime::now(),
+        Timestamp::now(),
     );
     let store = MockSessionStore::with_session(session);
     let (e, _) = engine_rejecting_refresh(store).await;
@@ -54,7 +54,7 @@ async fn token_expired_refresh_fails_clears_session() {
 #[tokio::test]
 async fn refresh_retries_when_error_is_retryable() {
     // Token expired a minute ago — the refresh outcome is decisive.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let (e, calls) = engine_with_failing_refresh(true, session).await;
     let _ = e.load_session(&HeaderMap::new()).await;
     // Initial call + REFRESH_MAX_ATTEMPTS - 1 retries == REFRESH_MAX_ATTEMPTS total.
@@ -66,7 +66,7 @@ async fn refresh_retries_when_error_is_retryable() {
 
 #[tokio::test]
 async fn refresh_does_not_retry_when_server_asks_for_a_long_delay() {
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     // A `Retry-After` past the in-request budget: waiting it out would hold the
     // browser's request, so the attempt stops and the session survives for the
     // next request to retry.
@@ -79,7 +79,7 @@ async fn refresh_does_not_retry_when_server_asks_for_a_long_delay() {
 
 #[tokio::test]
 async fn refresh_does_not_retry_when_error_is_non_retryable() {
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let (e, calls) = engine_with_failing_refresh(false, session).await;
     let _ = e.load_session(&HeaderMap::new()).await;
     // Non-retryable AS rejection (e.g. invalid_grant) must short-circuit at
@@ -89,7 +89,7 @@ async fn refresh_does_not_retry_when_error_is_non_retryable() {
 
 #[tokio::test]
 async fn refresh_success_persists_eagerly() {
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let e = LoginEngine::builder()
         .config(default_config())
         .grant(test_grant(TokenHttp).await)
@@ -103,7 +103,10 @@ async fn refresh_success_persists_eagerly() {
     let (session, set_cookies) = expect_active(loaded);
     assert!(e.session_store.save_called());
     // The refresh response carried expires_in=3600 — expiry moved well past now.
-    assert!(session.token_expiry() > SystemTime::now() + Duration::from_mins(30));
+    assert!(
+        session.upstream_tokens().unwrap().token_expiry
+            > Timestamp::now() + Duration::from_mins(30)
+    );
     // The eager save's Set-Cookie headers come back on the loaded result.
     assert_eq!(
         set_cookies,
@@ -116,7 +119,7 @@ async fn refresh_success_with_failing_save_defers_persistence() {
     // The refresh succeeded but the eager save didn't — the session (holding
     // the rotated refresh token) must survive with `Save` persistence so the
     // adapter's post-response persist acts as the retry.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let e = LoginEngine::builder()
         .config(default_config())
         .grant(test_grant(TokenHttp).await)
@@ -127,14 +130,17 @@ async fn refresh_success_with_failing_save_defers_persistence() {
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let pending = expect_pending(loaded);
     // The refresh itself was applied — only persistence is outstanding.
-    assert!(pending.session().token_expiry() > SystemTime::now() + Duration::from_mins(30));
+    assert!(
+        pending.session().upstream_tokens().unwrap().token_expiry
+            > Timestamp::now() + Duration::from_mins(30)
+    );
     // Not committed in this test — defuse the drop guard.
     pending.abandon();
 }
 
 #[tokio::test]
 async fn refresh_save_gone_clears_instead_of_deferring_or_serving() {
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let e = LoginEngine::builder()
         .config(default_config())
         .grant(test_grant(TokenHttp).await)
@@ -157,8 +163,13 @@ async fn commit_retries_the_deferred_refresh_save() {
     // The `PendingPersist` carries the refresh response so the post-response
     // commit can re-apply it (through the merge-safe path) once the store
     // recovers.
-    let mut session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
-    session.state.refresh_revision = 7;
+    let mut session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
+    session
+        .state
+        .upstream_tokens
+        .as_mut()
+        .unwrap()
+        .refresh_revision = 7;
     let mut e = LoginEngine::builder()
         .config(default_config())
         .grant(test_grant(TokenHttp).await)
@@ -169,7 +180,12 @@ async fn commit_retries_the_deferred_refresh_save() {
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let mut pending = expect_pending(loaded);
     assert_eq!(pending.expected_refresh_revision, 7);
-    Arc::make_mut(&mut pending.session).state.refresh_revision = 8;
+    Arc::make_mut(&mut pending.session)
+        .state
+        .upstream_tokens
+        .as_mut()
+        .unwrap()
+        .refresh_revision = 8;
     // A serving handle taken during the request survives the commit.
     let session = pending.session_arc();
 
@@ -186,7 +202,10 @@ async fn commit_retries_the_deferred_refresh_save() {
         vec![HeaderValue::from_static(MOCK_SAVE_COOKIE)]
     );
     // The applied refresh keeps the session's tokens fresh.
-    assert!(session.token_expiry() > SystemTime::now() + Duration::from_mins(30));
+    assert!(
+        session.upstream_tokens().unwrap().token_expiry
+            > Timestamp::now() + Duration::from_mins(30)
+    );
 }
 
 // ── Transient refresh failure inside the early-refresh window ─────────────
@@ -195,7 +214,7 @@ async fn commit_retries_the_deferred_refresh_save() {
 async fn transient_refresh_failure_with_valid_token_retains_session() {
     // Token expires 15s from now — inside the 30s refresh margin but still
     // valid. A transient refresh failure must not log the user out.
-    let session = refreshable_session(SystemTime::now() + Duration::from_secs(15));
+    let session = refreshable_session(Timestamp::now() + Duration::from_secs(15));
     let (e, calls) = engine_with_failing_refresh(true, session).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     // The default driver verdict is `Untracked`, so the retained session comes
@@ -215,7 +234,7 @@ async fn rejected_refresh_clears_session_even_with_valid_token() {
     // The AS conclusively rejected the refresh token (`invalid_grant` —
     // possibly reuse-detection revocation). Retention would serve a session
     // the AS just disowned; tear it down even though the token has 15s left.
-    let session = refreshable_session(SystemTime::now() + Duration::from_secs(15));
+    let session = refreshable_session(Timestamp::now() + Duration::from_secs(15));
     let (e, calls) = engine_rejecting_refresh(MockSessionStore::with_session(session)).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let (reason, _) = expect_cleared(loaded);
@@ -230,7 +249,7 @@ async fn non_retryable_failure_without_verdict_retains_session_with_valid_token(
     // A failure that is not retryable but carries no `invalid_grant` verdict
     // (a malformed or oversized response, a client misconfiguration) says
     // nothing about the refresh token, so the session must survive it.
-    let session = refreshable_session(SystemTime::now() + Duration::from_secs(15));
+    let session = refreshable_session(Timestamp::now() + Duration::from_secs(15));
     let (e, calls) = engine_with_failing_refresh(false, session).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let (_session, set_cookies) = expect_active(loaded);
@@ -241,7 +260,7 @@ async fn non_retryable_failure_without_verdict_retains_session_with_valid_token(
 
 #[tokio::test]
 async fn non_retryable_failure_without_verdict_after_expiry_is_unavailable() {
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let (e, _) = engine_with_failing_refresh(false, session).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     assert!(
@@ -258,9 +277,14 @@ async fn rejected_refresh_serves_concurrent_winner_without_clearing() {
     // committed first, so this request's `invalid_grant` is stale. Deleting
     // the record or clearing the shared pointer cookie would log the user
     // out of the winner's fresh credentials.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
-    let mut winner = refreshable_session(SystemTime::now() + Duration::from_hours(1));
-    winner.state.refresh_revision = 1;
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
+    let mut winner = refreshable_session(Timestamp::now() + Duration::from_hours(1));
+    winner
+        .state
+        .upstream_tokens
+        .as_mut()
+        .unwrap()
+        .refresh_revision = 1;
     let (e, _) = engine_rejecting_refresh(MockSessionStore::with_session_superseded_by(
         session, winner,
     ))
@@ -269,7 +293,7 @@ async fn rejected_refresh_serves_concurrent_winner_without_clearing() {
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
 
     let (current, set_cookies) = expect_active(loaded);
-    assert_eq!(current.state.refresh_revision, 1);
+    assert_eq!(current.upstream_tokens().unwrap().refresh_revision, 1);
     assert_eq!(set_cookies, [] as [HeaderValue; 0]);
     assert!(!e.session_store.revoke_called());
 }
@@ -279,12 +303,22 @@ async fn expired_concurrent_winner_is_retained_but_unavailable() {
     // Both teardown paths must preserve a newer revision without serving
     // its token if it has already expired.
     for has_refresh_token in [true, false] {
-        let mut session = refreshable_session(SystemTime::now() - Duration::from_mins(2));
+        let mut session = refreshable_session(Timestamp::now() - Duration::from_mins(2));
         if !has_refresh_token {
-            session.state.refresh_token = None;
+            session
+                .state
+                .upstream_tokens
+                .as_mut()
+                .unwrap()
+                .refresh_token = None;
         }
-        let mut winner = refreshable_session(SystemTime::now() - Duration::from_mins(1));
-        winner.state.refresh_revision = 1;
+        let mut winner = refreshable_session(Timestamp::now() - Duration::from_mins(1));
+        winner
+            .state
+            .upstream_tokens
+            .as_mut()
+            .unwrap()
+            .refresh_revision = 1;
         let (e, calls) = engine_rejecting_refresh(MockSessionStore::with_session_superseded_by(
             session, winner,
         ))
@@ -301,12 +335,17 @@ async fn expired_concurrent_winner_is_retained_but_unavailable() {
 #[tokio::test]
 async fn missing_refresh_token_serves_concurrent_winner_without_clearing() {
     let session = session_with(
-        SystemTime::now() - Duration::from_mins(1),
+        Timestamp::now() - Duration::from_mins(1),
         None,
-        SystemTime::now(),
+        Timestamp::now(),
     );
-    let mut winner = refreshable_session(SystemTime::now() + Duration::from_hours(1));
-    winner.state.refresh_revision = 1;
+    let mut winner = refreshable_session(Timestamp::now() + Duration::from_hours(1));
+    winner
+        .state
+        .upstream_tokens
+        .as_mut()
+        .unwrap()
+        .refresh_revision = 1;
     let e = engine(MockSessionStore::with_session_superseded_by(
         session, winner,
     ))
@@ -315,7 +354,7 @@ async fn missing_refresh_token_serves_concurrent_winner_without_clearing() {
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
 
     let (current, set_cookies) = expect_active(loaded);
-    assert!(current.refresh_token().is_some());
+    assert!(current.upstream_tokens().unwrap().refresh_token.is_some());
     assert_eq!(set_cookies, [] as [HeaderValue; 0]);
 }
 
@@ -323,7 +362,7 @@ async fn missing_refresh_token_serves_concurrent_winner_without_clearing() {
 async fn rejected_refresh_with_failed_teardown_retains_session() {
     // The teardown could not establish whether a newer refresh exists, so
     // neither the record nor the browser cookies may be cleared on a guess.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let (e, _) =
         engine_rejecting_refresh(MockSessionStore::with_session_failing_revoke(session)).await;
 
@@ -344,7 +383,7 @@ async fn transient_refresh_failure_with_expired_token_retains_session_unavailabl
     // its cookies must survive for a later retry (the outcome is
     // `RefreshUnavailable`, not a teardown): deleting here would permanently
     // destroy sessions that recover by themselves when the AS does.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let (e, _) = engine_with_failing_refresh(true, session).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     assert!(
@@ -362,13 +401,13 @@ async fn transient_refresh_failure_with_expired_token_retains_session_unavailabl
 async fn refresh_unavailable_session_recovers_when_the_as_does() {
     // The companion to the retention test: the same session, presented again
     // once the AS answers, refreshes and resumes without a fresh login.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let (e, _) = engine_with_failing_refresh(true, session).await;
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     assert!(matches!(loaded, LoadedSession::RefreshUnavailable));
 
     // Same (retained) session against a recovered AS.
-    let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+    let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
     let e = LoginEngine::builder()
         .config(default_config())
         .grant(test_grant(TokenHttp).await)
@@ -378,5 +417,8 @@ async fn refresh_unavailable_session_recovers_when_the_as_does() {
         .unwrap();
     let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
     let (recovered, _) = expect_active(loaded);
-    assert!(recovered.token_expiry() > SystemTime::now() + Duration::from_mins(30));
+    assert!(
+        recovered.upstream_tokens().unwrap().token_expiry
+            > Timestamp::now() + Duration::from_mins(30)
+    );
 }

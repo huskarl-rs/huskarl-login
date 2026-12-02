@@ -3,36 +3,28 @@ use std::time::Duration;
 use rstest::rstest;
 
 use super::*;
-use crate::test_support::header_map as req;
+use crate::{Timestamp, test_support::header_map as req};
 
 fn default_policy_config() -> LoginConfig {
     LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .build()
         .unwrap()
 }
 
 #[test]
-fn delegated_session_lifetime_has_no_crate_side_bound() {
-    assert_eq!(
-        default_policy_config().session_lifetime.bound(),
-        None,
-        "delegated lifetime imposes no crate-side cap"
-    );
-    assert_eq!(
-        SessionLifetime::Bounded(Duration::from_hours(8)).bound(),
-        Some(Duration::from_hours(8))
-    );
+fn login_config_defaults_to_login_only_without_upstream_tokens() {
+    let config = default_policy_config();
+    assert!(config.upstream_tokens.is_none());
+    assert!(config.auth_requirements.is_none());
+    assert_eq!(config.max_lifetime, Duration::from_hours(8));
 }
 
 #[test]
 fn rejects_zero_default_token_lifetime() {
-    let err = LoginConfig::builder()
-        .callback_path("/callback")
-        .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+    let err = UpstreamTokensConfig::builder()
         .default_token_lifetime(Duration::ZERO)
         .build()
         .unwrap_err();
@@ -50,7 +42,7 @@ fn rejects_zero_login_state_ttl() {
     let err = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .login_state_ttl(Duration::ZERO)
         .build()
         .unwrap_err();
@@ -64,41 +56,182 @@ fn rejects_zero_login_state_ttl() {
 }
 
 #[test]
-fn rejects_zero_bounded_lifetime_but_allows_delegated() {
+fn rejects_zero_max_lifetime() {
     let err = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::Bounded(Duration::ZERO))
+        .max_lifetime(Duration::ZERO)
         .build()
         .unwrap_err();
     assert!(matches!(
         err,
         ConfigError::InvalidDuration {
-            field: "session_lifetime",
+            field: "max_lifetime",
             ..
         }
     ));
-    // Delegation stays valid — the AS bounds the session instead.
-    assert_eq!(default_policy_config().session_lifetime.bound(), None);
 }
 
 #[test]
 fn rejects_refresh_margin_at_or_above_token_lifetime() {
-    let err = LoginConfig::builder()
-        .callback_path("/callback")
-        .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+    let err = UpstreamTokensConfig::builder()
         .default_token_lifetime(Duration::from_secs(60))
-        .token_refresh_margin(Duration::from_secs(60))
+        .refresh_margin(Duration::from_secs(60))
         .build()
         .unwrap_err();
     assert!(matches!(
         err,
         ConfigError::InvalidDuration {
-            field: "token_refresh_margin",
+            field: "refresh_margin",
             ..
         }
     ));
+}
+
+#[test]
+fn auth_requirements_fail_closed_and_enforce_acr_and_max_age() {
+    let now = Timestamp::UNIX_EPOCH + Duration::from_hours(10);
+    let reqs = AuthRequirements::builder()
+        .acr_values(vec!["phr".to_owned(), "aal2".to_owned()])
+        .max_age(Duration::from_mins(15))
+        .build();
+
+    assert!(reqs.satisfied_by(Some("phr"), Some(now - Duration::from_mins(5)), now));
+    assert!(reqs.satisfied_by(Some("aal2"), Some(now - Duration::from_mins(15)), now));
+    // Missing claims fail closed.
+    assert!(!reqs.satisfied_by(None, Some(now), now));
+    assert!(!reqs.satisfied_by(Some("phr"), None, now));
+    // Wrong ACR or stale auth_time (past max_age + leeway) fail.
+    assert!(!reqs.satisfied_by(Some("aal1"), Some(now), now));
+    assert!(!reqs.satisfied_by(Some("phr"), Some(now - Duration::from_mins(16)), now));
+    // Consistent clock-skew leeway tolerates an IdP clock slightly ahead on both
+    // callback and immediate session load, while rejecting severe skew.
+    assert!(reqs.satisfied_by(Some("phr"), Some(now + Duration::from_secs(3)), now));
+    assert!(!reqs.satisfied_by(Some("phr"), Some(now + Duration::from_secs(30)), now));
+}
+
+#[test]
+fn auth_requirements_validation_distinguishes_unconstrained_from_impossible() {
+    assert_eq!(AuthRequirements::default().validate(), Ok(()));
+    assert_eq!(
+        AuthRequirements::builder()
+            .max_age(Duration::ZERO)
+            .build()
+            .validate(),
+        Ok(())
+    );
+    let impossible = AuthRequirements::builder().acr_values(vec![]).build();
+    assert_eq!(
+        impossible.validate(),
+        Err(AuthRequirementsError::EmptyAcrValues)
+    );
+    for (a, b) in [
+        (&impossible, &AuthRequirements::default()),
+        (&AuthRequirements::default(), &impossible),
+    ] {
+        assert_eq!(
+            a.checked_tighten(b),
+            Err(AuthRequirementsError::EmptyAcrValues)
+        );
+    }
+}
+
+#[test]
+fn auth_requirements_checked_tighten_rejects_disjoint_sets_and_preserves_route_order() {
+    let base = AuthRequirements::builder()
+        .acr_values(vec!["aal2".to_owned(), "phr".to_owned()])
+        .max_age(Duration::from_mins(5))
+        .build();
+    let route = AuthRequirements::builder()
+        .acr_values(vec![
+            "phr".to_owned(),
+            "other".to_owned(),
+            "aal2".to_owned(),
+        ])
+        .max_age(Duration::from_hours(1))
+        .build();
+    let combined = base.checked_tighten(&route).unwrap();
+    assert_eq!(
+        combined.acr_values,
+        Some(vec!["phr".to_owned(), "aal2".to_owned()])
+    );
+    assert_eq!(combined.max_age, Some(Duration::from_mins(5)));
+    let disjoint = AuthRequirements::builder()
+        .acr_values(vec!["other".to_owned()])
+        .build();
+    assert_eq!(
+        base.checked_tighten(&disjoint),
+        Err(AuthRequirementsError::EmptyAcrValues)
+    );
+}
+
+#[test]
+fn login_config_rejects_unsatisfiable_baseline_requirements() {
+    let result = LoginConfig::builder()
+        .callback_path("/callback")
+        .scope(vec![])
+        .max_lifetime(Duration::from_hours(8))
+        .auth_requirements(AuthRequirements::builder().acr_values(vec![]).build())
+        .build();
+    assert!(matches!(
+        result,
+        Err(ConfigError::InvalidAuthRequirements {
+            source: AuthRequirementsError::EmptyAcrValues,
+        })
+    ));
+}
+
+#[test]
+fn auth_requirements_tighten_forms_join_semilattice() {
+    let now = Timestamp::UNIX_EPOCH + Duration::from_hours(10);
+    let bottom = AuthRequirements::default();
+    let base = AuthRequirements::builder()
+        .acr_values(vec!["aal2".to_owned(), "phr".to_owned()])
+        .max_age(Duration::from_hours(1))
+        .build();
+    let route_age_only = AuthRequirements::builder()
+        .max_age(Duration::from_mins(5))
+        .build();
+    let route_acr_only = AuthRequirements::builder()
+        .acr_values(vec!["phr".to_owned()])
+        .build();
+    let disjoint = AuthRequirements::builder()
+        .acr_values(vec!["other".to_owned()])
+        .build();
+
+    // Identity and idempotence.
+    assert_eq!(base.tighten(&bottom), base);
+    assert_eq!(bottom.tighten(&base), base);
+    assert_eq!(base.tighten(&base), base);
+
+    // Tightening with a route-specific max_age preserves baseline acr_values.
+    let joined = base.tighten(&route_age_only);
+    assert_eq!(
+        joined.acr_values.as_deref(),
+        Some(&["aal2".to_owned(), "phr".to_owned()][..])
+    );
+    assert_eq!(joined.max_age, Some(Duration::from_mins(5)));
+
+    // A weaker route max_age cannot relax a stricter baseline max_age.
+    assert_eq!(
+        route_age_only.tighten(&base).max_age,
+        Some(Duration::from_mins(5))
+    );
+
+    // Intersecting acr_values keeps only values allowed by both.
+    let narrowed = base.tighten(&route_acr_only);
+    assert_eq!(
+        narrowed.acr_values.as_deref(),
+        Some(&["phr".to_owned()][..])
+    );
+    assert!(narrowed.satisfied_by(Some("phr"), Some(now), now));
+    assert!(!narrowed.satisfied_by(Some("aal2"), Some(now), now));
+
+    // Disjoint acr_values yield an unsatisfiable requirement (fails closed).
+    let impossible = base.tighten(&disjoint);
+    assert!(!impossible.is_empty());
+    assert!(!impossible.satisfied_by(Some("aal2"), Some(now), now));
+    assert!(!impossible.satisfied_by(Some("other"), Some(now), now));
 }
 
 #[test]
@@ -183,19 +316,10 @@ fn navigations_only_counts_legacy_navigation_via_accept() {
 }
 
 #[test]
-fn login_config_token_refresh_margin_defaults_30s() {
-    assert_eq!(
-        default_policy_config().token_refresh_margin,
-        Duration::from_secs(30)
-    );
-}
-
-#[test]
-fn login_config_default_token_lifetime_defaults_1h() {
-    assert_eq!(
-        default_policy_config().default_token_lifetime,
-        Duration::from_hours(1)
-    );
+fn upstream_tokens_config_defaults() {
+    let upstream = UpstreamTokensConfig::default();
+    assert_eq!(upstream.refresh_margin, Duration::from_secs(30));
+    assert_eq!(upstream.default_token_lifetime, Duration::from_hours(1));
 }
 
 #[test]
@@ -211,18 +335,21 @@ fn login_config_lifetime_fields_override() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::Bounded(Duration::from_hours(1)))
-        .token_refresh_margin(Duration::from_mins(1))
-        .default_token_lifetime(Duration::from_hours(2))
+        .max_lifetime(Duration::from_hours(1))
+        .upstream_tokens(
+            UpstreamTokensConfig::builder()
+                .refresh_margin(Duration::from_mins(1))
+                .default_token_lifetime(Duration::from_hours(2))
+                .build()
+                .unwrap(),
+        )
         .login_state_ttl(Duration::from_mins(30))
         .build()
         .unwrap();
-    assert_eq!(
-        config.session_lifetime,
-        SessionLifetime::Bounded(Duration::from_hours(1))
-    );
-    assert_eq!(config.token_refresh_margin, Duration::from_mins(1));
-    assert_eq!(config.default_token_lifetime, Duration::from_hours(2));
+    assert_eq!(config.max_lifetime, Duration::from_hours(1));
+    let upstream = config.upstream_tokens.unwrap();
+    assert_eq!(upstream.refresh_margin, Duration::from_mins(1));
+    assert_eq!(upstream.default_token_lifetime, Duration::from_hours(2));
     assert_eq!(config.login_state_ttl, Duration::from_mins(30));
 }
 
@@ -231,7 +358,7 @@ fn login_config_callback_path_must_start_with_slash() {
     let err = LoginConfig::builder()
         .callback_path("callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .build()
         .unwrap_err();
     assert!(matches!(err, ConfigError::InvalidCallbackPath { .. }));
@@ -243,7 +370,7 @@ fn login_config_callback_path_must_not_contain_query_or_fragment() {
         let err = LoginConfig::builder()
             .callback_path(path)
             .scope(vec![])
-            .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+            .max_lifetime(Duration::from_hours(8))
             .build()
             .unwrap_err();
         assert!(matches!(err, ConfigError::InvalidCallbackPath { .. }));
@@ -261,7 +388,7 @@ fn login_config_paths_reject_control_characters() {
         let err = LoginConfig::builder()
             .callback_path(path)
             .scope(vec![])
-            .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+            .max_lifetime(Duration::from_hours(8))
             .build()
             .unwrap_err();
         assert!(
@@ -276,7 +403,7 @@ fn login_config_strip_prefix_must_start_with_slash() {
     let err = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("internal")
         .build()
         .unwrap_err();
@@ -289,7 +416,7 @@ fn login_config_strip_prefix_must_not_contain_query_fragment_or_semicolon() {
         let err = LoginConfig::builder()
             .callback_path("/callback")
             .scope(vec![])
-            .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+            .max_lifetime(Duration::from_hours(8))
             .strip_prefix(prefix)
             .build()
             .unwrap_err();
@@ -307,7 +434,7 @@ fn login_config_logout_accepted() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .logout(LogoutConfig::builder().path("/logout").build().unwrap())
         .build()
         .unwrap();
@@ -347,7 +474,7 @@ fn login_config_post_logout_redirect_uri_must_be_absolute() {
     let err = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .logout(
             LogoutConfig::builder()
                 .path("/logout")
@@ -368,7 +495,7 @@ fn login_config_post_logout_redirect_uri_absolute_accepted() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .logout(
             LogoutConfig::builder()
                 .path("/logout")
@@ -391,7 +518,7 @@ fn login_config_cookie_prefix_rejects_unsafe_characters() {
         let err = LoginConfig::builder()
             .callback_path("/callback")
             .scope(vec![])
-            .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+            .max_lifetime(Duration::from_hours(8))
             .login_cookie_prefix(prefix)
             .build()
             .unwrap_err();
@@ -407,7 +534,7 @@ fn login_config_cookie_prefix_accepts_safe_characters() {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .login_cookie_prefix("my-app_2")
         .build()
         .unwrap();
@@ -435,7 +562,7 @@ fn browser_callback_path_mapping(
     let config = LoginConfig::builder()
         .callback_path(callback_path)
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .maybe_base_path(base_path.map(str::to_owned))
         .maybe_strip_prefix(strip_prefix.map(str::to_owned))
         .build()
@@ -449,7 +576,7 @@ fn browser_logout_path_uses_the_same_external_path_mapping() {
         .callback_path("/internal/callback")
         .base_path("/base")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("/internal")
         .logout(
             LogoutConfig::builder()
@@ -516,7 +643,7 @@ fn base_path_with_semicolon_rejected_as_unsafe_cookie_scope() {
         .callback_path("/callback")
         .base_path("/a;b")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .build()
         .unwrap_err();
     assert!(matches!(err, ConfigError::InvalidBasePath { .. }));
@@ -589,7 +716,7 @@ fn strip_prefix_not_matching_callback_path_is_rejected() {
     let err = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("/other")
         .build()
         .unwrap_err();
@@ -602,7 +729,7 @@ fn strip_prefix_segment_collision_in_callback_path_is_rejected() {
         .callback_path("/application/callback")
         .base_path("/public")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("/app")
         .build()
         .unwrap_err();
@@ -614,7 +741,7 @@ fn strip_prefix_not_matching_logout_path_is_rejected() {
     let err = LoginConfig::builder()
         .callback_path("/internal/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("/internal")
         .logout(LogoutConfig::builder().path("/logout").build().unwrap())
         .build()
@@ -627,7 +754,7 @@ fn strip_prefix_segment_collision_in_logout_path_is_rejected() {
     let err = LoginConfig::builder()
         .callback_path("/app/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("/app")
         .logout(
             LogoutConfig::builder()
@@ -645,7 +772,7 @@ fn strip_prefix_matching_both_paths_is_accepted() {
     let config = LoginConfig::builder()
         .callback_path("/internal/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(8))
         .strip_prefix("/internal")
         .logout(
             LogoutConfig::builder()

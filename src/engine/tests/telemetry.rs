@@ -295,9 +295,9 @@ fn metrics_callback_token_exchange_failed_when_grant_complete_fails() {
 fn metrics_refresh_no_refresh_token_when_none_available() {
     let ((), counters) = with_metrics(async {
         let session = session_with(
-            SystemTime::now() - Duration::from_mins(1),
+            Timestamp::now() - Duration::from_mins(1),
             None,
-            SystemTime::now(),
+            Timestamp::now(),
         );
         let e = engine(MockSessionStore::with_session(session)).await;
         let _ = e.load_session(&HeaderMap::new()).await.unwrap();
@@ -326,9 +326,9 @@ fn metrics_refresh_failed_when_grant_refresh_fails() {
     let ((), counters) = with_metrics(async {
         use crate::core::secrets::SecretString;
         let session = session_with(
-            SystemTime::now() - Duration::from_mins(1),
+            Timestamp::now() - Duration::from_mins(1),
             Some(RefreshToken::new(SecretString::new("test_refresh"), None)),
-            SystemTime::now(),
+            Timestamp::now(),
         );
         let (e, _) = engine_rejecting_refresh(MockSessionStore::with_session(session)).await;
         let _ = e.load_session(&HeaderMap::new()).await.unwrap();
@@ -421,7 +421,7 @@ fn metrics_invalid_session_teardown_preserves_driver_reason() {
 #[test]
 fn metrics_refresh_failed_retained_on_transient_failure_with_valid_token() {
     let ((), counters) = with_metrics(async {
-        let session = refreshable_session(SystemTime::now() + Duration::from_secs(15));
+        let session = refreshable_session(Timestamp::now() + Duration::from_secs(15));
         let e = LoginEngine::builder()
             .config(default_config())
             .grant(test_grant(FailingHttp::new(true).0).await)
@@ -471,7 +471,7 @@ fn metrics_refresh_failed_unavailable_on_transient_failure_with_expired_token() 
     // dashboards can tell "AS down, users seeing 503s" from both teardowns
     // and the still-serving retained case.
     let ((), counters) = with_metrics(async {
-        let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+        let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
         let e = LoginEngine::builder()
             .config(default_config())
             .grant(test_grant(FailingHttp::new(true).0).await)
@@ -496,7 +496,7 @@ fn metrics_refresh_failed_unavailable_on_transient_failure_with_expired_token() 
 #[test]
 fn metrics_refresh_ok_on_successful_refresh() {
     let ((), counters) = with_metrics(async {
-        let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+        let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
         let e = LoginEngine::builder()
             .config(default_config())
             .grant(test_grant(TokenHttp).await)
@@ -649,7 +649,7 @@ fn diagnostics_report_eager_persist_failure_once_before_deferred_recovery() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let ((), counters) = crate::test_support::with_metrics(async {
-        let session = refreshable_session(SystemTime::now() - Duration::from_mins(1));
+        let session = refreshable_session(Timestamp::now() - Duration::from_mins(1));
         let mut engine = LoginEngine::builder()
             .config(default_config())
             .grant(test_grant(TokenHttp).await)
@@ -840,7 +840,7 @@ fn disabled_metrics_emit_nothing_for_login_and_cookie_operations() {
 #[test]
 fn metrics_retry_delay_cap_counts_once_without_scheduling() {
     let ((), counters) = with_metrics(async {
-        let session = refreshable_session(SystemTime::now() - Duration::from_secs(60));
+        let session = refreshable_session(Timestamp::now() - Duration::from_secs(60));
         let (engine, _) =
             engine_with_refresh_advice(RetryAdvice::retry_after(Duration::from_secs(60)), session)
                 .await;

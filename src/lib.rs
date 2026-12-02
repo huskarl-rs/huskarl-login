@@ -98,6 +98,7 @@ mod enrich;
 mod error_page;
 mod session_state;
 mod store_session;
+mod time;
 
 #[cfg(test)]
 mod test_support;
@@ -106,8 +107,8 @@ pub use core::EndpointUrl;
 
 pub use completed_login::CompletedLogin;
 pub use config::{
-    ActivityPolicy, ConfigError, InvalidRoutePath, LoginConfig, LogoutConfig, RoutePath,
-    SessionLifetime,
+    ActivityPolicy, AuthRequirements, AuthRequirementsError, ConfigError, InvalidRoutePath,
+    LoginConfig, LogoutConfig, RoutePath, UpstreamTokensConfig,
 };
 pub use cookie::{CookieName, InvalidCookieName};
 pub use cookie_session::{
@@ -118,11 +119,12 @@ pub use engine::{
 };
 pub use enrich::{NoEnrichment, SessionEnricher};
 pub use error_page::{DefaultErrorPage, ErrorPage, ErrorPageResponse};
+pub use jiff::Timestamp;
 pub use liveness::{DEFAULT_IDLE_TIMEOUT, LivenessConfig, LivenessStore, LivenessVerdict};
 pub use session::{
     DriverLoad, InvalidSessionReason, SessionDriver, SessionError, SessionErrorKind, SessionPolicy,
 };
-pub use session_state::{Session, SessionState};
+pub use session_state::{Session, SessionState, UpstreamTokens};
 pub use store_session::{
     ExternalSessionStore, LoadOutcome, PersistedSession, PersistedSessionState, SaveOutcome,
     SessionNotFound, StoreBackedSessionStore, StoreBackedSessionStoreBuilder, VersionConflict,

@@ -14,13 +14,15 @@ use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
 use crate::{
+    Timestamp,
     completed_login::CompletedLogin,
     config::RoutePath,
     cookie::{CookieName, CookieSealer, DEFAULT_COOKIE_MAX_AGE, decode_payload, encode_payload},
     core::{
         crypto::seal::AeadSealerUnsealer,
-        platform::{MaybeSendSync, SystemTime},
+        platform::MaybeSendSync,
         prelude::*,
+        time::{Clock, PlatformClock},
     },
     enrich::{NoEnrichment, SessionEnricher},
     metrics::DecryptResult,
@@ -28,7 +30,7 @@ use crate::{
         DriverLoad, InvalidSessionReason, SessionDriver, SessionError, SessionErrorKind,
         SessionPolicy,
     },
-    session_state::{Session, SessionState, bounded_time_add},
+    session_state::{Session, SessionState},
 };
 
 const CHUNK_SIZE: usize = 3800;
@@ -78,7 +80,8 @@ impl<T: Session + Clone + Serialize + for<'de> Deserialize<'de> + MaybeSendSync 
 }
 
 /// The default [`CookieSessionStore`] payload: a transparent newtype over
-/// [`SessionState`], carrying no claims beyond its `sub`/`sid`.
+/// [`SessionState`], including identity and authentication claims, lifecycle
+/// timestamps, and any tokens retained by configuration.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CookieSession(SessionState);
@@ -112,16 +115,14 @@ impl From<SessionState> for CookieSession {
 /// Cookie sessions are stateless: [`SessionDriver::revoke`] is a no-op and
 /// [`SessionDriver::clear_session_cookies`] only clears the cooperating
 /// browser's cookie (no server-side revocation, no idle timeout); a stolen copy
-/// stays valid until the
-/// [`SessionLifetime::Bounded`](crate::SessionLifetime) cap elapses. Prefer a
-/// bounded lifetime with this store — see [the session
-/// model](crate::_docs::explanation::session_model). For revocation, use
-/// [`StoreBackedSessionStore`](crate::StoreBackedSessionStore).
+/// stays valid until
+/// [`LoginConfig::max_lifetime`](crate::LoginConfig::max_lifetime) elapses. For
+/// revocation, use [`StoreBackedSessionStore`](crate::StoreBackedSessionStore).
 ///
 /// # Example
 ///
 /// Supply a sealer backed by your configured key. The default payload retains
-/// token and timing state plus `sub`/`sid`; use
+/// identity, authentication, and lifetime state, with optional tokens; use
 /// [an application session](crate::_docs::how_to::enrichment) to retain other claims.
 ///
 /// ```
@@ -143,16 +144,22 @@ impl From<SessionState> for CookieSession {
 /// See [Rotate cookie encryption keys](crate::_docs::how_to::cookie_keys) for
 /// a sealer that can read cookies across key changes.
 pub struct CookieSessionStore<C = CookieSession> {
+    clock: Arc<dyn Clock>,
     /// Shared cookie-sealing machinery — see [`CookieSealer`].
     sealer: CookieSealer,
     enricher: Box<dyn SessionEnricher<SessionState, C>>,
     /// Chunk budget enforced on save — see the builder's `max_chunks`.
     max_chunks: usize,
-    /// The [`SessionLifetime::Bounded`](crate::SessionLifetime) cap, stamped
-    /// by the engine at construction; frozen into each new session's
-    /// [`SessionState::expire_at`] at login. `None` until stamped (or when
-    /// the lifetime is delegated).
-    max_lifetime: Option<Duration>,
+    /// The [`LoginConfig::max_lifetime`](crate::LoginConfig::max_lifetime) cap,
+    /// stamped by the engine at construction; frozen into each new session's
+    /// [`SessionState::expire_at`] at login. Defaults to `max_age` until stamped.
+    max_lifetime: Duration,
+    /// Default upstream access-token lifetime when upstream tokens are enabled;
+    /// `None` in login-only mode.
+    upstream_default_lifetime: Option<Duration>,
+    /// Whether to retain the raw ID token in [`SessionState::id_token`] for
+    /// `id_token_hint` on logout.
+    retain_id_token: bool,
 }
 
 #[bon::bon]
@@ -173,8 +180,8 @@ impl<C> CookieSessionStore<C> {
         /// not cover the callback route.
         #[builder(default = RoutePath::root())]
         cookie_path: RoutePath,
-        /// Cookie `Max-Age`; defaults to 400 days. The engine clamps it to the
-        /// [`SessionLifetime::Bounded`](crate::SessionLifetime) cap at
+        /// Cookie `Max-Age`; defaults to 400 days. The engine clamps it to
+        /// [`LoginConfig::max_lifetime`](crate::LoginConfig::max_lifetime) at
         /// construction, so the browser discards the cookie when the session
         /// can no longer be valid; set it explicitly only to go *shorter*.
         #[builder(default = DEFAULT_COOKIE_MAX_AGE)]
@@ -196,6 +203,7 @@ impl<C> CookieSessionStore<C> {
         max_chunks: usize,
     ) -> Self {
         Self {
+            clock: Arc::new(PlatformClock),
             sealer: CookieSealer::builder()
                 .sealer(sealer)
                 .cookie_name(cookie_name)
@@ -204,7 +212,9 @@ impl<C> CookieSessionStore<C> {
                 .build(),
             enricher,
             max_chunks: max_chunks.max(1),
-            max_lifetime: None,
+            max_lifetime: max_age,
+            upstream_default_lifetime: None,
+            retain_id_token: false,
         }
     }
 }
@@ -355,25 +365,20 @@ impl<C: CookiePayload> CookieSessionStore<C> {
         let kid = sealed.kid;
         self.sealer.record_encrypt(kid.as_deref());
 
-        let now = SystemTime::now();
-        let configured_deadline = self
-            .max_lifetime
-            .map(|cap| bounded_time_add(session.created_at(), cap));
-        let deadline = match (session.expire_at(), configured_deadline) {
-            (Some(frozen), Some(configured)) => Some(frozen.min(configured)),
-            (frozen, configured) => frozen.or(configured),
-        };
-        let attrs = if let Some(deadline) = deadline {
-            let remaining = deadline
-                .duration_since(now)
-                .map_err(|_| SessionError::from(SessionErrorKind::Gone))?;
-            if remaining == Duration::ZERO {
-                return Err(SessionErrorKind::Gone.into());
-            }
-            self.sealer.cookie_attrs_with_max_age(remaining)
-        } else {
-            self.sealer.cookie_attrs()
-        };
+        let now = self.clock.now();
+        let configured_deadline = session
+            .created_at()
+            .checked_add(self.max_lifetime)
+            .unwrap_or(Timestamp::MAX);
+        let deadline = session.expire_at().min(configured_deadline);
+        let remaining: Duration = deadline
+            .duration_since(now)
+            .try_into()
+            .map_err(|_| SessionError::from(SessionErrorKind::Gone))?;
+        if remaining == Duration::ZERO {
+            return Err(SessionErrorKind::Gone.into());
+        }
+        let attrs = self.sealer.cookie_attrs_with_max_age(remaining);
         let mut headers = Vec::with_capacity(num_chunks + 2);
         for (i, chunk) in chunks.iter().enumerate() {
             headers.push(self.build_chunk_header(i, chunk, &attrs)?);
@@ -458,8 +463,11 @@ impl<C: CookiePayload> SessionDriver for CookieSessionStore<C> {
         // to revoke. It only loses the friendly already-authenticated fallback.
         policy.validate_logout_cookie_path(self.sealer.cookie_path())?;
         self.sealer.apply_session_policy(policy);
-        // Retained to freeze `SessionState::expire_at` into new sessions.
+        // Retained to freeze `SessionState::expire_at` and token/logout policy into new sessions.
         self.max_lifetime = policy.max_lifetime();
+        self.upstream_default_lifetime = policy.upstream_default_lifetime();
+        self.retain_id_token = policy.retain_id_token();
+        self.clock = policy.clock();
         Ok(())
     }
 
@@ -481,10 +489,15 @@ impl<C: CookiePayload> SessionDriver for CookieSessionStore<C> {
     async fn create(
         &self,
         completed: CompletedLogin,
-        default_lifetime: std::time::Duration,
         headers: &http::HeaderMap,
     ) -> Result<(C, Vec<HeaderValue>), SessionError> {
-        let state = SessionState::from_completed(&completed, default_lifetime, self.max_lifetime);
+        let state = SessionState::from_completed(
+            &completed,
+            self.max_lifetime,
+            self.upstream_default_lifetime,
+            self.retain_id_token,
+            self.clock.now(),
+        );
         let session = self.enricher.build_session(state, &completed).await?;
         let cookies = self.save_session(&session, headers).await?;
         Ok((session, cookies))

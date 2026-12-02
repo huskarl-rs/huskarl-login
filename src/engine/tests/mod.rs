@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,8 +20,8 @@ use super::{
 };
 use crate::{
     ActivityPolicy, CompletedLogin, LivenessVerdict, LoginConfig, LogoutConfig,
-    PersistedSessionState, Session, SessionDriver, SessionError, SessionErrorKind, SessionLifetime,
-    SessionState, StoreBackedSessionStore,
+    PersistedSessionState, Session, SessionDriver, SessionError, SessionErrorKind, SessionState,
+    StoreBackedSessionStore, Timestamp, UpstreamTokens, UpstreamTokensConfig,
     client::{
         grant::authorization_code::{AuthorizationCodeGrant, PendingState},
         token::RefreshToken,
@@ -160,7 +160,22 @@ impl HttpClient for TokenHttp {
 /// direct delivery (no PAR) and performs no HTTP, so the double only sees
 /// token-endpoint requests.
 async fn test_grant(http_client: impl HttpClient + 'static) -> AuthorizationCodeGrant {
+    test_grant_with_time(
+        http_client,
+        crate::core::time::PlatformClock,
+        crate::core::time::PlatformTimer,
+    )
+    .await
+}
+
+async fn test_grant_with_time(
+    http_client: impl HttpClient + 'static,
+    clock: impl crate::core::time::Clock + 'static,
+    timer: impl crate::core::time::Timer + 'static,
+) -> AuthorizationCodeGrant {
     AuthorizationCodeGrant::builder()
+        .clock(clock)
+        .timer(timer)
         .client_id("client")
         .http_client(http_client)
         .client_auth(NoAuth)
@@ -206,24 +221,30 @@ impl Session for MockSession {
 }
 
 fn session_with(
-    token_expiry: SystemTime,
+    token_expiry: Timestamp,
     refresh_token: Option<RefreshToken>,
-    created_at: SystemTime,
+    created_at: Timestamp,
 ) -> MockSession {
     MockSession {
         state: crate::SessionState::builder()
-            .token_expiry(token_expiry)
-            .maybe_refresh_token(refresh_token)
+            .upstream_tokens(
+                UpstreamTokens::builder()
+                    .access_token(crate::core::secrets::SecretString::new("test_access"))
+                    .token_expiry(token_expiry)
+                    .maybe_refresh_token(refresh_token)
+                    .build(),
+            )
             .created_at(created_at)
+            .expire_at(created_at + Duration::from_hours(24))
             .build(),
     }
 }
 
 fn valid_session() -> MockSession {
     session_with(
-        SystemTime::now() + Duration::from_hours(1),
+        Timestamp::now() + Duration::from_hours(1),
         None,
-        SystemTime::now(),
+        Timestamp::now(),
     )
 }
 
@@ -234,6 +255,7 @@ fn variant_name(loaded: &LoadedSession<MockSession>) -> &'static str {
     match loaded {
         LoadedSession::Missing => "Missing",
         LoadedSession::RefreshUnavailable => "RefreshUnavailable",
+        LoadedSession::StepUpRequired { .. } => "StepUpRequired",
         LoadedSession::Cleared { .. } => "Cleared",
         LoadedSession::Active { .. } => "Active",
         LoadedSession::ActivePending { .. } => "ActivePending",
@@ -304,6 +326,8 @@ impl AeadUnsealer for NoopSealer {
     }
 }
 
+type AppliedPolicyRecord = (bool, Duration, Option<Duration>, bool);
+
 #[allow(clippy::struct_excessive_bools)] // Independent failure controls for test scenarios.
 struct MockSessionStore {
     session: Mutex<Option<MockSession>>,
@@ -327,7 +351,7 @@ struct MockSessionStore {
     /// Records the values the engine stamps via
     /// [`SessionDriver::apply_session_policy`], so a test can assert the
     /// deployment policy (secure flag, lifetime bound) reaches the store.
-    applied_policy: Mutex<Option<(bool, Option<Duration>)>>,
+    applied_policy: Mutex<Option<AppliedPolicyRecord>>,
     /// The sealer returned from [`SessionDriver::session_sealer`]. `None`
     /// falls back to [`NoopSealer`]; a test that exercises the engine's
     /// default-login-state-sealer path sets a real sealer here.
@@ -431,8 +455,11 @@ impl MockSessionStore {
     fn revoke_called(&self) -> bool {
         *self.revoke_called.lock().unwrap()
     }
-    fn applied_policy(&self) -> Option<(bool, Option<Duration>)> {
-        *self.applied_policy.lock().unwrap()
+    fn applied_policy(&self) -> Option<(bool, Duration)> {
+        self.applied_policy
+            .lock()
+            .unwrap()
+            .map(|(secure, max, _, _)| (secure, max))
     }
 }
 
@@ -448,7 +475,12 @@ impl SessionDriver for MockSessionStore {
         &mut self,
         policy: &crate::SessionPolicy,
     ) -> Result<(), crate::ConfigError> {
-        *self.applied_policy.lock().unwrap() = Some((policy.secure(), policy.max_lifetime()));
+        *self.applied_policy.lock().unwrap() = Some((
+            policy.secure(),
+            policy.max_lifetime(),
+            policy.upstream_default_lifetime(),
+            policy.retain_id_token(),
+        ));
         Ok(())
     }
 
@@ -467,15 +499,24 @@ impl SessionDriver for MockSessionStore {
     async fn create(
         &self,
         completed: CompletedLogin,
-        default_lifetime: Duration,
         _: &HeaderMap,
     ) -> Result<(MockSession, Vec<HeaderValue>), SessionError> {
         // Honor the stamped policy like the real stores: freeze `expire_at`
         // from the max_lifetime the engine applied at construction.
-        let max_lifetime = self.applied_policy().and_then(|(_, max)| max);
+        let (_, max_lifetime, upstream_default_lifetime, retain_id_token) = self
+            .applied_policy
+            .lock()
+            .unwrap()
+            .unwrap_or((true, Duration::from_hours(8), None, false));
         Ok((
             MockSession {
-                state: SessionState::from_completed(&completed, default_lifetime, max_lifetime),
+                state: SessionState::from_completed(
+                    &completed,
+                    max_lifetime,
+                    upstream_default_lifetime,
+                    retain_id_token,
+                    Timestamp::now(),
+                ),
             },
             vec![],
         ))
@@ -503,7 +544,7 @@ impl SessionDriver for MockSessionStore {
             .lock()
             .unwrap()
             .push(expected_refresh_revision);
-        session.apply_refresh(response, lifetime);
+        session.state.apply_refresh(response, lifetime);
         self.save(session, headers).await
     }
 
@@ -526,9 +567,9 @@ impl SessionDriver for MockSessionStore {
     async fn check_liveness(
         &self,
         _: &MockSession,
-        _: SystemTime,
+        _: Timestamp,
         record_activity: bool,
-        _: Option<SystemTime>,
+        _: Timestamp,
     ) -> Result<LivenessVerdict, SessionError> {
         *self.last_record_activity.lock().unwrap() = Some(record_activity);
         Ok(self.verdict)
@@ -595,7 +636,6 @@ impl SessionDriver for ErrorSessionStore {
     async fn create(
         &self,
         _: CompletedLogin,
-        _: Duration,
         _: &HeaderMap,
     ) -> Result<(MockSession, Vec<HeaderValue>), SessionError> {
         unimplemented!()
@@ -620,7 +660,17 @@ fn default_config() -> LoginConfig {
     LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
+        .upstream_tokens(UpstreamTokensConfig::default())
+        .build()
+        .unwrap()
+}
+
+fn login_only_config() -> LoginConfig {
+    LoginConfig::builder()
+        .callback_path("/callback")
+        .scope(vec![])
+        .max_lifetime(Duration::from_hours(24))
         .build()
         .unwrap()
 }
@@ -629,7 +679,7 @@ fn config_with_logout() -> LoginConfig {
     LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec![])
-        .session_lifetime(SessionLifetime::DelegatedToAuthorizationServer)
+        .max_lifetime(Duration::from_hours(24))
         .logout(LogoutConfig::builder().path("/logout").build().unwrap())
         .build()
         .unwrap()
@@ -669,7 +719,7 @@ fn logout_headers() -> HeaderMap {
 // ── Login-state cookie helper ─────────────────────────────────────────────
 
 async fn seal_login_cookie(state: &str, original_url: &str) -> String {
-    seal_login_cookie_at(state, original_url, SystemTime::now()).await
+    seal_login_cookie_at(state, original_url, Timestamp::now()).await
 }
 
 /// Builds a [`PendingState`] for tests. It is `#[non_exhaustive]` upstream, so
@@ -685,12 +735,13 @@ fn test_pending_state(state: &str) -> PendingState {
     .unwrap()
 }
 
-async fn seal_login_cookie_at(state: &str, original_url: &str, created_at: SystemTime) -> String {
+async fn seal_login_cookie_at(state: &str, original_url: &str, created_at: Timestamp) -> String {
     let sealer = AeadV1Sealer::new(test_cipher().await);
     let cookie = super::LoginStateCookie {
         original_url: original_url.to_owned(),
         pending_state: test_pending_state(state),
         created_at,
+        auth_requirements: None,
     };
     let payload = crate::cookie::encode_payload(&cookie).unwrap();
     let output = sealer
@@ -719,12 +770,12 @@ fn login_cookie_name(state: &str) -> String {
 /// A session whose access token expires at `token_expiry` and that holds a
 /// refresh token — i.e. one that enters the refresh path on load whenever
 /// `token_expiry` is within the refresh margin.
-fn refreshable_session(token_expiry: SystemTime) -> MockSession {
+fn refreshable_session(token_expiry: Timestamp) -> MockSession {
     use crate::core::secrets::SecretString;
     session_with(
         token_expiry,
         Some(RefreshToken::new(SecretString::new("test_refresh"), None)),
-        SystemTime::now(),
+        Timestamp::now(),
     )
 }
 
@@ -778,7 +829,10 @@ fn token_response_fixture() -> crate::client::grant::core::TokenResponse {
         .access_token(SecretString::new("refreshed-access-token"))
         .token_type("Bearer")
         .build()
-        .into_token_response(None, SystemTime::now())
+        .into_token_response_with_receipt(
+            None,
+            crate::test_support::token_receipt(Timestamp::now()),
+        )
         .unwrap()
 }
 
@@ -788,6 +842,10 @@ mod logout;
 mod persist;
 mod redirect;
 mod refresh;
+mod responses;
 mod routing;
 mod session;
+mod step_up;
 mod telemetry;
+mod termination;
+mod time;
