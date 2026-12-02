@@ -99,8 +99,8 @@ For the reasoning behind retained sessions and retryable responses, read
 1. Check the configured absolute lifetime and the deadline frozen into sessions
    when they were created. Raising the configured limit does not extend those
    existing sessions; start a new login to check the new limit.
-2. Check provider refresh-token lifetime and revocation, especially with a
-   delegated session lifetime.
+2. If upstream tokens are enabled, check provider refresh-token lifetime and
+   revocation. Login-only sessions do not refresh tokens.
 3. For store-backed sessions, check the persisted deadline and whether each
    successful write retains the TTL. Check clock skew and premature cleanup.
 4. If liveness tracking is attached, check the idle timeout and which requests

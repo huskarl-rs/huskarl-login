@@ -1,16 +1,27 @@
 # Token refresh and refresh-token rotation
 
-[`load_session`](crate::engine::LoginEngine::load_session) refreshes the access
-token when it is at or near expiry. On each load, the proactive threshold is
-independently sampled between 75% and 100% of
-[`token_refresh_margin`](crate::LoginConfig): 22.5–30 seconds before expiry
-with the default margin. This spreads refresh decisions without sleeping in
-the request path. Expired tokens are always due; a zero margin disables
-proactive refresh. Without a refresh token, the
-session remains active until access-token expiry, subject to its absolute
-lifetime and idle-timeout checks. Entering the refresh margin alone does not
-end it. Once the access token expires, a session without a refresh token is
-cleared. Two aspects of refresh have consequences for how you deploy the crate.
+When [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens) is
+enabled, [`load_session`](crate::engine::LoginEngine::load_session) refreshes
+the access token when it is at or near expiry. On each load, the proactive
+threshold is independently sampled between 75% and 100% of
+[`UpstreamTokensConfig::refresh_margin`](crate::UpstreamTokensConfig::refresh_margin):
+22.5–30 seconds before expiry with the default margin. This spreads refresh
+decisions without sleeping in the request path. Expired tokens are always due;
+a zero margin disables proactive refresh. Without a refresh token, the session
+remains active until access-token expiry, subject to its absolute lifetime,
+authentication requirements, and idle-timeout checks. Entering the refresh
+margin alone does not end it. Once the access token expires, a session without
+a refresh token is cleared.
+
+In login-only mode (`upstream_tokens: None`), new sessions omit upstream tokens.
+Disabling management does not remove tokens from existing sessions: the engine
+skips both refresh and access-token expiry checks, so token expiry alone does
+not end those sessions. [`Session::upstream_tokens`](crate::Session::upstream_tokens)
+and [`Session::access_token`](crate::Session::access_token) expose stored state
+regardless of the current configuration. Token presence does not guarantee
+refresh management or validity; an active session can expose an expired token.
+
+Two aspects of refresh have consequences for how you deploy the crate.
 
 ## Eager persistence after refresh
 
@@ -27,7 +38,7 @@ eagerly closes that window.
 
 The store-backed persist uses compare-and-swap to merge with the latest record.
 An unrelated application update survives the refresh. A separate
-[`SessionState::refresh_revision`](crate::SessionState::refresh_revision) fences
+[`UpstreamTokens::refresh_revision`](crate::UpstreamTokens::refresh_revision) fences
 refresh results: the engine captures it before exchange, and a successful
 refresh commit increments it. If it has changed, the driver discards the delayed
 response and returns the current stored session without another write. This
@@ -81,9 +92,12 @@ served:
 - access token **expired** → the session is retained but the request cannot be
   served: [`load_session`](crate::engine::LoginEngine::load_session) yields
   [`RefreshUnavailable`](crate::engine::LoadedSession::RefreshUnavailable), and
-  the adapter should respond with a retryable error (e.g. `503` with
-  `Retry-After`) — *not* treat the user as anonymous, which would bounce them
-  into a login flow against the same unavailable server.
+  the adapter should use
+  [`refresh_unavailable_response`](crate::engine::LoginEngine::refresh_unavailable_response)
+  for `503` with `Retry-After: 5`. This is local retry guidance, not a delay
+  supplied by the authorization server. Retain the session and fail the
+  request; treating the user as anonymous would bounce them into a login flow
+  against the same unavailable server.
 
 Failing the request instead of deleting the session matters because deletion is
 irreversible: an AS outage or a deployment misconfiguration that outlasts a token

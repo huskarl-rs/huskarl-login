@@ -18,6 +18,12 @@ and deserialization. Enrichment runs at login; it does not automatically reload
 profile data on later requests or refreshes. Request the provider scopes needed
 for your selected claims (for example, `profile` or `email` alongside `openid`).
 
+For portable route authorization, [`LoginConfig::retain_claims`](crate::LoginConfig::retain_claims)
+can retain selected validated claims in the framework-managed seed without a
+custom session type. [`ClaimRequirements`](crate::ClaimRequirements) evaluates
+current rules against that snapshot; see
+[claim authorization](crate::_docs::how_to::authorization).
+
 ## No claims, no I/O — `build()`
 
 Use the default `CookieSession` payload and call `build()` to retain token and
@@ -181,62 +187,15 @@ session's persisted-state field. The claim-mapping and I/O logic can stay the sa
 
 ## Customizing the `Session` trait
 
-Beyond _building_ the session, a custom session type can override two
-[`Session`](crate::Session) methods to change runtime behavior. Both default to
-the [`SessionState`](crate::SessionState) baseline.
+Beyond _building_ the session, a custom session type only needs to implement
+[`Session::state`](crate::Session::state) and
+[`Session::set_state`](crate::Session::set_state). Framework-managed state —
+including `sub`, `sid`, `auth_time`, `acr`, optional
+[`UpstreamTokens`](crate::UpstreamTokens) (when
+[`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens) is
+enabled), and the optional raw `id_token` (when
+[`LogoutConfig::retain_id_token`](crate::LogoutConfig::retain_id_token) is
+enabled) — lives directly in [`SessionState`](crate::SessionState).
 
-### Storing the `id_token` for relying-party-initiated logout
-
-[`SessionState`](crate::SessionState) does not keep the raw `id_token` JWT (it
-would add ~1 KB to every cookie request). If your identity provider supports
-OIDC RP-Initiated Logout and you want a clean logout experience without an
-OpenID Provider confirmation page, store the `id_token` in your type and
-override [`Session::id_token`](crate::Session::id_token) so the engine can send
-it as `id_token_hint`:
-
-```rust
-# use huskarl_login::client::token::IdToken;
-# use huskarl_login::{Session, SessionState};
-# struct MySession {
-#     state: SessionState,
-#     id_token: Option<IdToken>,
-# }
-impl Session for MySession {
-    fn id_token(&self) -> Option<&IdToken> {
-        self.id_token.as_ref()
-    }
-    // ...other methods
-#     fn state(&self) -> &SessionState { &self.state }
-#     fn set_state(&mut self, state: SessionState) { self.state = state; }
-}
-```
-
-### Updating custom fields on token refresh
-
-If any of your custom fields derive from a token response, override
-[`Session::apply_refresh`](crate::Session::apply_refresh) to update them
-alongside the [`SessionState`](crate::SessionState):
-
-```rust
-# use huskarl_login::core::platform::Duration;
-# use huskarl_login::client::grant::core::TokenResponse;
-# use huskarl_login::{Session, SessionState};
-# struct MySession { state: SessionState }
-# impl Session for MySession {
-#     fn state(&self) -> &SessionState { &self.state }
-#     fn set_state(&mut self, state: SessionState) { self.state = state; }
-fn apply_refresh(&mut self, token_response: &TokenResponse, default_lifetime: Duration) {
-    let new_state = self.state().refreshed(token_response, default_lifetime);
-    self.set_state(new_state);
-    // update your own fields from token_response here
-}
-# }
-```
-
-For store-backed sessions, refresh can be replayed against freshly loaded state
-during a compare-and-swap retry. Preserve unrelated application fields and keep
-external side effects out of `apply_refresh`. If custom refresh fields can
-change independently of the refresh token and whole-second expiry, commit a
-pending refresh before allowing a whole-session save: the save guard does not
-compare custom fields. See [`Session::apply_refresh`](crate::Session::apply_refresh)
-and [session updates](crate::_docs::how_to::external_store#save-a-whole-session-only-when-replacement-is-intended).
+You can still override [`Session::id_token`](crate::Session::id_token) if your
+application stores the raw ID token separately.

@@ -57,6 +57,7 @@ when you need server-enforced revocation and protection against stale updates.
 | --- | --- |
 | Understand sessions, refresh, and lifetime policy | [Explanations](https://docs.rs/huskarl-login/latest/huskarl_login/_docs/explanation/) |
 | Add claims or application data to a session | [Build an application session](https://docs.rs/huskarl-login/latest/huskarl_login/_docs/how_to/enrichment/) |
+| Authorize routes using ID-token claims | [Authorize routes using ID-token claims](https://docs.rs/huskarl-login/latest/huskarl_login/_docs/how_to/authorization/) |
 | Use a database or other session backend | [Implement an external session store](https://docs.rs/huskarl-login/latest/huskarl_login/_docs/how_to/external_store/) |
 | Configure or troubleshoot a deployment | [How-to guides](https://docs.rs/huskarl-login/latest/huskarl_login/_docs/how_to/) |
 | Learn how to assemble the engine | [Engine tutorial](https://docs.rs/huskarl-login/latest/huskarl_login/_docs/tutorial/getting_started/) |

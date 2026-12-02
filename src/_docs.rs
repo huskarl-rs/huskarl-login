@@ -63,6 +63,7 @@ pub mod explanation {
 /// - [Choose and configure a deployment](how_to::deployment).
 /// - [Build a framework adapter](how_to::adapter).
 /// - [Build an application session](how_to::enrichment).
+/// - [Authorize routes using ID-token claims](how_to::authorization).
 /// - [Implement an external session store](how_to::external_store).
 /// - [Add idle-timeout tracking](how_to::liveness).
 /// - [Configure public and ingress URLs](how_to::url_mapping).
@@ -73,6 +74,9 @@ pub mod explanation {
 /// - [Troubleshoot browser login](how_to::troubleshooting).
 /// - [Adapt an existing integration](how_to::migration).
 pub mod how_to {
+    #[doc = include_str!("../docs/how_to/authorization.md")]
+    pub mod authorization {}
+
     #[doc = include_str!("../docs/how_to/deployment.md")]
     pub mod deployment {}
 

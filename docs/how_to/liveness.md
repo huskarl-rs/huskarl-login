@@ -3,7 +3,7 @@
 Use this with an existing [`StoreBackedSessionStore`](crate::StoreBackedSessionStore)
 when inactivity should expire sessions on a request. Cookie sessions do not
 support idle tracking. Without a liveness store, store-backed sessions have only
-the coarse retention bound enforced by their record deadlines.
+the absolute lifetime bound enforced by the engine and their record deadlines.
 
 ## Implement the activity backend
 
@@ -23,8 +23,8 @@ race. Methods return `MaybeSendBoxFuture`, so wrap async backend calls in
 `Box::pin(async move { ... })`.
 
 Apply the supplied absolute `deadline`, allowing for clock skew as described in
-the [retention contract](crate::ExternalSessionStore#ttl-contract). `None` means
-no TTL. Do not replace it with `now + idle_timeout`: an entry expiring before
+the [retention contract](crate::ExternalSessionStore#ttl-contract). The deadline
+is required. Do not replace it with `now + idle_timeout`: an entry expiring before
 its session record can make an idle session appear active again.
 
 Wrap backend errors in [`SessionError`](crate::SessionError). To capture individual
@@ -55,9 +55,10 @@ fn with_idle_timeout<E: ExternalSessionStore>(
 }
 ```
 
-Pass the returned driver to the engine or adapter builder. The driver uses this
-idle timeout when computing session-record retention as well as activity-entry
-retention. `touch_min_interval` must be less than `idle_timeout`.
+Pass the returned driver to the engine or adapter builder. The driver bounds
+both session-record retention and activity-entry retention by the session's
+effective absolute deadline (`min(session.expire_at(), created_at + max_lifetime)`).
+`touch_min_interval` must be less than `idle_timeout`.
 
 Choose [`LoginConfig::activity_policy`](crate::LoginConfig::activity_policy) for
 which requests advance activity. `NavigationsOnly` excludes background polling;
@@ -76,6 +77,6 @@ metadata. Idle checks still run on requests that do not count as activity.
   and confirm the request still succeeds. Observe the failure counter when enabled.
 
 Idle tracking deliberately fails open on missing entries and backend failures;
-it is not a strict inactivity guarantee during an outage. The
-[liveness explanation](crate::_docs::explanation::liveness) describes retention
-and timing limits, including the effect of token refresh.
+it is not a strict inactivity guarantee during an outage. For details on
+retention and fail-open behavior, see the
+[liveness explanation](crate::_docs::explanation::liveness).

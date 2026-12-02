@@ -83,11 +83,10 @@ use std::sync::Mutex;
 
 use huskarl_login::core::{
     crypto::{cipher::AeadCipher, seal::AeadV1Sealer},
-    platform::SystemTime,
 };
 use huskarl_login::{
     ExternalSessionStore, PersistedSession, PersistedSessionState, SaveOutcome, Session,
-    SessionError, SessionState, StoreBackedSessionStore,
+    SessionError, SessionState, StoreBackedSessionStore, Timestamp,
 };
 use uuid::Uuid;
 
@@ -115,7 +114,7 @@ impl From<PersistedSessionState> for MySession {
 
 #[derive(Default)]
 struct InMemoryStore {
-    rows: Mutex<HashMap<Uuid, (MySession, i32, SystemTime)>>,
+    rows: Mutex<HashMap<Uuid, (MySession, i32, Timestamp)>>,
 }
 
 impl ExternalSessionStore for InMemoryStore {
@@ -127,7 +126,7 @@ impl ExternalSessionStore for InMemoryStore {
     async fn insert(
         &self,
         session: &MySession,
-        deadline: SystemTime,
+        deadline: Timestamp,
     ) -> Result<(), SessionError> {
         let key = session.persisted().session_key;
         self.rows.lock().unwrap().insert(key, (session.clone(), 0, deadline));
@@ -143,7 +142,7 @@ impl ExternalSessionStore for InMemoryStore {
         &self,
         session: &MySession,
         expected: i32,
-        deadline: SystemTime,
+        deadline: Timestamp,
     ) -> Result<SaveOutcome, SessionError> {
         let key = session.persisted().session_key;
         let mut rows = self.rows.lock().unwrap();
@@ -221,14 +220,15 @@ the backend's classified [`SessionError`](crate::SessionError), propagated uncha
 
 ## Add idle-timeout tracking
 
-Every deployment has an idle bound
-([`idle_timeout`](crate::LivenessConfig::idle_timeout), default 30 days); the
-[TTL contract](crate::ExternalSessionStore#ttl-contract) enforces it coarsely by reaping records whose horizon has
-passed. For precise per-request enforcement, attach a
-[`LivenessStore`](crate::LivenessStore) with
-[`with_liveness`](crate::StoreBackedSessionStore::with_liveness). See the
-[idle-timeout guide](crate::_docs::how_to::liveness) for backend requirements,
-attachment, and verification.
+The driver retains external-store records until the session's absolute deadline
+([`LoginConfig::max_lifetime`](crate::LoginConfig::max_lifetime)). Without a
+[`LivenessStore`](crate::LivenessStore), the engine does not enforce an idle
+timeout, and abandoned records remain in storage until `max_lifetime`. To
+enforce idle expiry, attach a [`LivenessStore`](crate::LivenessStore) with
+[`with_liveness`](crate::StoreBackedSessionStore::with_liveness). By default,
+[`LivenessConfig::idle_timeout`](crate::LivenessConfig::idle_timeout) is 30
+days. For backend requirements, attachment, and verification, see the
+[idle-timeout guide](crate::_docs::how_to::liveness).
 
 ## Save a whole session only when replacement is intended
 

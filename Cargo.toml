@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 keywords = ["oauth2", "oidc", "security", "authentication", "login"]
 categories = ["authentication"]
 readme = "README.md"
+exclude = ["formal/"]
 
 # Keep this crate standalone when checked out beside the upstream workspace.
 [workspace]
@@ -33,15 +34,14 @@ bon = { version = "3.9", features = ["experimental-generics-setters"] }
 bytes = "1"
 ciborium = "0.2"
 http = { version = "1", default-features = false }
-# Use the sibling checkout while its Jiff 1 migration awaits release.
 huskarl = { version = "0.11.11", default-features = false }
 huskarl-core = { version = "0.10.11", default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 metrics = { version = "0.24", default-features = false, optional = true }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", default-features = false, features = ["std"] }
 serde_html_form = "0.4"
+serde_json = { version = "1", default-features = false, features = ["std"] }
 snafu = { version = "0.9", default-features = false, features = ["rust_1_81", "std"] }
 strum = { version = "0.28", default-features = false, features = ["derive"] }
 uuid = { version = "1", features = ["v7", "serde"] }

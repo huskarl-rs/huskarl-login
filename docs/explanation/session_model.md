@@ -83,7 +83,8 @@ the adapter to handle:
 | `Active` | Authentication is usable and persisted | Serve the application session and deliver any returned cookies |
 | `ActivePending` | Authentication is usable, but a refreshed session still needs a persistence retry | Serve the session, then commit the pending persist |
 | `Cleared` | A presented session was conclusively invalid | Deliver its cookie clears, then serve anonymously or start login |
-| `RefreshUnavailable` | An expired access token could not be refreshed because of a transient failure | Return a retryable error; do not delete the session or treat it as anonymous |
+| `StepUpRequired` | A valid session did not meet the route's `acr` / `max_age` requirements | Keep the existing session intact and pass the returned challenge to `respond_to_step_up` (or serve anonymously on optional-auth routes) |
+| `RefreshUnavailable` | An expired upstream access token could not be refreshed because of a transient failure | Return a retryable error; do not delete the session or treat it as anonymous |
 
 This separation keeps authentication policy in the adapter: the same engine
 can protect private routes while still allowing optional authentication on
@@ -93,7 +94,7 @@ public routes.
 
 Absolute lifetime and idle timeout are separate policies. Read
 [Session lifetime policy](crate::_docs::explanation::session_lifetime) to
-understand delegated and bounded lifetimes, and
+understand absolute lifetime and authentication freshness, and
 [Server-side liveness](crate::_docs::explanation::liveness) for idle tracking.
 
 For cookie delivery, logout races, and browser-state guarantees, see

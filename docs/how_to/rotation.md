@@ -87,7 +87,7 @@ those writers too. See
 ## 5. Roll out and observe
 
 Repeat the staging checks with your intended
-[`token_refresh_margin`](crate::LoginConfig) and provider configuration.
+[`UpstreamTokensConfig::refresh_margin`](crate::UpstreamTokensConfig::refresh_margin) and provider configuration.
 Each load independently jitters its threshold within 75–100% of the margin.
 This can reduce simultaneous exchanges, but does not prevent concurrency races
 or recover a lost refresh response.

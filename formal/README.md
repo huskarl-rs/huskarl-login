@@ -73,8 +73,8 @@ the runner itself except Docker's normal image acquisition.
   increment the refresh revision. Historical store counterexamples disable the
   guard to demonstrate the defect.
 - One independent application update is allowed. Refresh leaves that field
-  untouched, matching the built-in session refresh behavior. Custom
-  `Session::apply_refresh` implementations can violate that assumption.
+  untouched, matching the built-in refresh behavior, which updates only the
+  framework-managed upstream token state.
 - Cookie saves prepare an entire coherent cookie bundle; delivery replaces the
   browser's bundle. Chunk parsing, partial header handling, and cryptography are
   outside this model. Store refreshes emit no replacement pointer cookie.

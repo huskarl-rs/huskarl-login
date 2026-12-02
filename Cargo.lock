@@ -834,9 +834,9 @@ dependencies = [
  "getrandom 0.4.3",
  "gloo-timers",
  "http",
- "huskarl-core 0.10.11 (registry+https://github.com/rust-lang/crates.io-index)",
- "huskarl-macros 0.4.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "jiff 0.2.46",
+ "huskarl-core",
+ "huskarl-macros",
+ "jiff",
  "metrics",
  "rand 0.10.3",
  "serde",
@@ -846,37 +846,6 @@ dependencies = [
  "subtle",
  "tokio",
  "web-time",
-]
-
-[[package]]
-name = "huskarl-core"
-version = "0.10.11"
-dependencies = [
- "arc-swap",
- "base64",
- "bon",
- "bytes",
- "form_urlencoded",
- "futures-timer",
- "futures-util",
- "getrandom 0.4.3",
- "gloo-timers",
- "hex",
- "http",
- "httpdate",
- "huskarl-macros 0.4.2",
- "jiff 1.1.0",
- "rand 0.10.3",
- "serde",
- "serde_json",
- "sha2",
- "snafu",
- "strum 0.27.2",
- "subtle",
- "tokio",
- "url",
- "web-time",
- "zeroize",
 ]
 
 [[package]]
@@ -897,8 +866,8 @@ dependencies = [
  "hex",
  "http",
  "httpdate",
- "huskarl-macros 0.4.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "jiff 0.2.46",
+ "huskarl-macros",
+ "jiff",
  "metrics",
  "rand 0.10.3",
  "serde",
@@ -916,14 +885,16 @@ dependencies = [
 [[package]]
 name = "huskarl-crypto-native"
 version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23e2f6c92c0f8a2c681be9622622ace65ef92054311bcaa5bde72150bcc3ab18"
 dependencies = [
  "aead",
  "aes-gcm",
  "chacha20poly1305",
  "ed25519-dalek",
  "hmac",
- "huskarl-core 0.10.11",
- "huskarl-macros 0.4.2",
+ "huskarl-core",
+ "huskarl-macros",
  "p256",
  "p384",
  "pkcs8",
@@ -947,10 +918,10 @@ dependencies = [
  "ciborium",
  "http",
  "huskarl",
- "huskarl-core 0.10.11 (registry+https://github.com/rust-lang/crates.io-index)",
+ "huskarl-core",
  "huskarl-crypto-native",
  "huskarl-reqwest",
- "jiff 0.2.46",
+ "jiff",
  "metrics",
  "metrics-util",
  "rand 0.10.3",
@@ -962,17 +933,6 @@ dependencies = [
  "strum 0.28.0",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "huskarl-macros"
-version = "0.4.2"
-dependencies = [
- "darling",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
 ]
 
 [[package]]
@@ -991,12 +951,14 @@ dependencies = [
 [[package]]
 name = "huskarl-reqwest"
 version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec6ca917132f913f3de980621cda836b760f908b6db3fc6cf4cb03465a60386b"
 dependencies = [
  "bon",
  "bytes",
  "http",
- "huskarl-core 0.10.11",
- "huskarl-macros 0.4.2",
+ "huskarl-core",
+ "huskarl-macros",
  "reqwest",
  "snafu",
 ]
@@ -1217,22 +1179,8 @@ version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
 dependencies = [
- "jiff-core 0.1.8",
- "jiff-static 0.2.46",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
-dependencies = [
- "jiff-core 1.1.0",
- "jiff-static 1.1.0",
+ "jiff-core",
+ "jiff-static",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -1249,36 +1197,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "jiff-core"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
-dependencies = [
- "log",
-]
-
-[[package]]
 name = "jiff-static"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
 dependencies = [
- "jiff-core 0.1.8",
+ "jiff-core",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "jiff-static"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
-dependencies = [
- "jiff-core 1.1.0",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
 ]
 
 [[package]]

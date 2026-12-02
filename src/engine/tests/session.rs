@@ -181,6 +181,49 @@ async fn login_only_session_stays_active_without_upstream_tokens_or_refresh() {
     assert!(!e.session_store.revoke_called());
 }
 
+#[rstest]
+#[case::without_refresh_token(false)]
+#[case::with_refresh_token(true)]
+#[tokio::test]
+async fn disabling_token_management_retains_existing_expired_tokens(
+    #[case] has_refresh_token: bool,
+) {
+    use crate::core::{secrets::SecretString, time::ManualTime};
+
+    let now = Timestamp::from_second(1_700_000_000).unwrap();
+    let time = ManualTime::new(now);
+    let expiry = now - Duration::from_mins(1);
+    let refresh_token =
+        has_refresh_token.then(|| RefreshToken::new(SecretString::new("test_refresh"), None));
+    let session = session_with(expiry, refresh_token.clone(), now - Duration::from_hours(1));
+    // Load a session retained from a deployment that managed upstream tokens.
+    let mut config = default_config();
+    config.upstream_tokens = None;
+    let (http, calls) = RejectingHttp::new();
+    let e = LoginEngine::builder()
+        .config(config)
+        .grant(test_grant_with_time(http, time.clone(), time).await)
+        .session_store(MockSessionStore::with_session(session))
+        .sealer(test_sealer().await)
+        .build()
+        .unwrap();
+
+    let loaded = e.load_session(&HeaderMap::new()).await.unwrap();
+    let (active, cookies) = expect_active(loaded);
+    let tokens = active.upstream_tokens().unwrap();
+    assert_eq!(tokens.token_expiry, expiry);
+    assert_eq!(tokens.access_token.expose_secret(), "test_access");
+    assert_eq!(tokens.refresh_token, refresh_token);
+    assert_eq!(
+        active.access_token().unwrap().expose_secret(),
+        "test_access"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cookies, [] as [HeaderValue; 0]);
+    assert!(!e.session_store.save_called());
+    assert!(!e.session_store.revoke_called());
+}
+
 #[tokio::test]
 async fn step_up_required_leaves_existing_session_intact() {
     let now = Timestamp::now();

@@ -84,15 +84,14 @@ mod request;
 mod response;
 mod session;
 
+#[cfg(test)]
+use refresh::REFRESH_MAX_ATTEMPTS;
 pub use request::{error_chain, is_cors_preflight, is_cross_site_request, is_navigation_request};
 pub use response::{
     DefaultPersistFailurePolicy, LoadedSession, LoginResponse, PendingPersist,
     PendingPersistBuilder, PersistFailurePolicy, SetCookies, StepUpChallenge, TeardownReason,
     TerminateSessionOutcome,
 };
-
-#[cfg(test)]
-use refresh::REFRESH_MAX_ATTEMPTS;
 use session::is_too_far_future;
 
 #[cfg(test)]

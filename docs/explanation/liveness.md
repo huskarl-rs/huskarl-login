@@ -14,21 +14,19 @@ down on an [`Expired`](crate::LivenessVerdict) verdict.
 Login initializes `last_active` when the session record is created, so the idle
 clock starts at login rather than at the first request after the callback. Like
 later activity writes, this initial touch is best-effort: a failure leaves the
-record's storage deadline as the fail-open bound.
+session's absolute lifetime bound as the fail-open cap.
 
-Every store-backed deployment has a storage idle bound —
-[`idle_timeout`](crate::LivenessConfig::idle_timeout) defaults to 30 days
-([`DEFAULT_IDLE_TIMEOUT`](crate::DEFAULT_IDLE_TIMEOUT)); there is no unbounded
-mode. The default is deliberately long: it changes nothing for deployments
-with real idle requirements, while guaranteeing that storage for sessions
-nobody uses anymore is eventually reclaimed (see the
-[TTL contract](crate::ExternalSessionStore#ttl-contract)).
-
-Cookie sessions, and store-backed sessions without a liveness store, report
-[`Untracked`](crate::LivenessVerdict) — there is no `last_active` to judge, so
-per-request enforcement doesn't happen for them. Store-backed sessions still
-get the coarse form: records whose activity horizon has passed are reaped by
-the storage TTL.
+Cookie sessions and store-backed sessions without a
+[`LivenessStore`](crate::LivenessStore) report
+[`Untracked`](crate::LivenessVerdict). Because there is no `last_active`
+timestamp to evaluate, the engine does not enforce an idle timeout. Without a
+liveness store, abandoned external-store records (including any stored upstream
+refresh tokens) remain in storage until
+[`LoginConfig::max_lifetime`](crate::LoginConfig::max_lifetime). If you use a
+long `max_lifetime` and want idle sessions to expire earlier, attach a
+`LivenessStore`. By default, `LivenessConfig::default()` sets
+[`idle_timeout`](crate::LivenessConfig::idle_timeout) to 30 days
+([`DEFAULT_IDLE_TIMEOUT`](crate::DEFAULT_IDLE_TIMEOUT)).
 
 ## Fail open
 
@@ -60,19 +58,12 @@ subsequent activity writes are:
 
 ## Entry TTLs and fail-open
 
-The deadline handed to the store ([`touch`](crate::LivenessStore::touch)) is
-the record's storage deadline — the sooner of the session's effective absolute
-deadline and the activity horizon `max(now, token_expiry) + idle_timeout` —
-never a sliding idle TTL. The ordering matters: a missing entry reads as
-active, so an entry that expired **before** its record would resurrect an idle
-session; an entry that outlives its record is harmless, because the record is
-what serves requests. Anchoring the horizon to `token_expiry` rather than
-`now` keeps the entry alive across the whole gap to the next possible
-record write (a token refresh), which is what preserves that ordering.
-
-One softness is accepted: a token refresh extends the record's deadline, but
-the entry keeps the deadline from its last touch until the next one. A session
-whose final activity triggered a refresh can therefore fail open — read as
-active — for up to one access-token lifetime past its idle timeout. That
-window is small against realistic idle timeouts and consistent with fail-open
-during a liveness outage.
+The driver passes the session's effective absolute deadline
+(`min(session.expire_at(), created_at + max_lifetime)`) to
+[`LivenessStore::touch`](crate::LivenessStore::touch) rather than a sliding
+idle TTL. This matches the backing session record's retention TTL. Because a
+missing liveness entry reads as active, an entry that expires before its record
+resurrects an idle session. Matching the record's absolute deadline keeps the
+liveness entry alive for the full lifetime of the record, and lets active
+login-only sessions remain valid without rewriting the backing record on every
+request.

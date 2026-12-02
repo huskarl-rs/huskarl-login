@@ -27,7 +27,7 @@ redirect URI you pass to the grant:
 
 ```rust
 use std::time::Duration;
-use huskarl_login::{LoginConfig, LogoutConfig, SessionLifetime, url};
+use huskarl_login::{LoginConfig, LogoutConfig, url};
 use huskarl_login::core::url_mapping::PublicUrlMapping;
 
 let redirect_uri: http::Uri = "https://example.com/app/callback".parse()?;
@@ -39,7 +39,7 @@ let config = LoginConfig::builder()
     .url_mapping(mapping)
     .callback_path(callback.as_str())
     .scope(vec!["openid".to_owned()])
-    .session_lifetime(SessionLifetime::Bounded(Duration::from_secs(8 * 60 * 60)))
+    .max_lifetime(Duration::from_secs(8 * 60 * 60))
     .logout(LogoutConfig::builder()
         .path("/internal/logout")
         .post_logout_redirect_uri("https://example.com/app/signed-out")

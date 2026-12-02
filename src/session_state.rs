@@ -52,9 +52,12 @@ mod compat_expire_at {
     }
 }
 
-/// Framework-managed upstream OAuth 2.0 token state stored in [`SessionState`]
-/// when [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens)
-/// is enabled.
+/// Upstream OAuth 2.0 token state retained in [`SessionState`].
+///
+/// New sessions retain this state when
+/// [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens) is
+/// enabled. Existing sessions can still contain it after management is disabled;
+/// its presence does not guarantee refresh management or token validity.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 pub struct UpstreamTokens {
@@ -164,11 +167,12 @@ impl UpstreamTokens {
 /// [`SessionEnricher`](crate::SessionEnricher) and preserve it inside their
 /// session type. Use [`SessionState::builder`] for tests and custom flows.
 ///
-/// The raw ID token is stored only when
+/// When creating a session, the raw ID token is stored only when
 /// [`LogoutConfig::retain_id_token`](crate::LogoutConfig::retain_id_token) is
 /// enabled; upstream access and refresh tokens are stored only when
 /// [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens) is
-/// enabled.
+/// enabled. Disabling upstream token management does not remove tokens from
+/// existing sessions.
 #[non_exhaustive]
 #[derive(Clone, Serialize, Deserialize, bon::Builder)]
 pub struct SessionState {
@@ -202,9 +206,9 @@ pub struct SessionState {
     /// is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<IdToken>,
-    /// Upstream OAuth 2.0 tokens, present only when
-    /// [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens) is
-    /// enabled.
+    /// Stored upstream OAuth 2.0 tokens, if retained at login. Existing sessions
+    /// keep this state after [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens)
+    /// is disabled; its presence does not guarantee refresh management or validity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_tokens: Option<UpstreamTokens>,
     /// When the session was created (initial login).
@@ -368,14 +372,23 @@ pub trait Session {
         self.state().id_token.as_ref()
     }
 
-    /// Upstream OAuth 2.0 token state, when
-    /// [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens) is
-    /// enabled.
+    /// Returns stored upstream OAuth 2.0 token state, if present, regardless of
+    /// the current [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens)
+    /// configuration.
+    ///
+    /// Token presence does not guarantee refresh management or token validity.
+    /// With management disabled, existing tokens remain accessible even after
+    /// expiry; the engine neither refreshes them nor checks their expiry.
     fn upstream_tokens(&self) -> Option<&UpstreamTokens> {
         self.state().upstream_tokens.as_ref()
     }
 
-    /// The upstream access token secret, if upstream tokens are enabled.
+    /// Returns the stored upstream access token secret, if present, regardless
+    /// of the current [`LoginConfig::upstream_tokens`](crate::LoginConfig::upstream_tokens)
+    /// configuration.
+    ///
+    /// Token presence does not guarantee refresh management or token validity.
+    /// This accessor can return an expired token; see [`Self::upstream_tokens`].
     fn access_token(&self) -> Option<&SecretString> {
         self.upstream_tokens().map(|tokens| &tokens.access_token)
     }

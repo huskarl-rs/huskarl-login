@@ -53,6 +53,7 @@
 //! | --- | --- |
 //! | Understand sessions, refresh, and lifetime policy | [Explanations](_docs::explanation) |
 //! | Add claims or application data to a session | [Build an application session](_docs::how_to::enrichment) |
+//! | Authorize routes using ID-token claims | [Authorize routes using ID-token claims](_docs::how_to::authorization) |
 //! | Use a database or other session backend | [Implement an external session store](_docs::how_to::external_store) |
 //! | Configure or troubleshoot a deployment | [How-to guides](_docs::how_to) |
 //! | Learn how to assemble the engine | [Engine tutorial](_docs::tutorial::getting_started) |

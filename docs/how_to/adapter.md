@@ -97,7 +97,72 @@ Two contract points, both covered in depth elsewhere:
   adapter's responsibility — see the
   [response-caching guide](crate::_docs::how_to::caching).
 
+## Validate route authentication requirements
+
+Before serving requests, check each route's requirements against the engine's
+baseline. [`effective_auth_requirements`](crate::engine::LoginEngine::effective_auth_requirements)
+returns their checked composition so an adapter can reject incompatible route
+configuration during construction:
+
+```rust
+use huskarl_login::{AuthRequirements, AuthRequirementsError, SessionDriver};
+use huskarl_login::engine::LoginEngine;
+
+fn validate_route<SD: SessionDriver>(
+    engine: &LoginEngine<SD>,
+    requirements: &AuthRequirements,
+) -> Result<(), AuthRequirementsError> {
+    engine.effective_auth_requirements(Some(requirements))?;
+    Ok(())
+}
+```
+
+`acr_values: None` is unconstrained, while `Some(vec![])` allows no ACR value.
+Baseline and route sets must overlap. For policy composition independent of an
+engine, use [`AuthRequirements::checked_tighten`](crate::AuthRequirements::checked_tighten);
+use [`validate`](crate::AuthRequirements::validate) for standalone requirements.
+These checks detect contradictions in the policy, without checking which ACR
+values the provider supports.
+
+The engine rejects an impossible baseline during configuration or engine
+construction. If incompatible route requirements reach
+[`redirect_to_login_with`](crate::engine::LoginEngine::redirect_to_login_with),
+it returns `500 Internal Server Error` for navigation and API requests, before
+provider I/O or login-state cookie creation. Diagnostics report
+[`AuthRequirementsError`](crate::AuthRequirementsError) with operation `Start`.
+An existing session cannot satisfy an empty ACR set and yields `StepUpRequired`.
+Its challenge preserves that empty set, so
+[`respond_to_step_up`](crate::engine::LoginEngine::respond_to_step_up) also
+rejects the impossible flow.
+
+## Use common session-failure responses
+
+Use [`refresh_unavailable_response`](crate::engine::LoginEngine::refresh_unavailable_response)
+for `LoadedSession::RefreshUnavailable`. It renders the configured error page
+with `503`, `Cache-Control: no-store`, and `Retry-After: 5`, while retaining the
+session. The delay is local retry guidance; this outcome carries no provider
+retry advice and can also require a configuration fix.
+
+Use [`session_error_response`](crate::engine::LoginEngine::session_error_response)
+for returned `SessionError`s. Its default mapping is `Unavailable` → `503`,
+`Conflict` → `409`, `Gone` → `401` with `WWW-Authenticate: Cookie`, and other
+kinds → `500`. It uses the configured error page with a generic message and
+`no-store`, without exposing error context or sources. Observe returned errors
+at the adapter call site; rendering does not report them to diagnostics.
+
+These are response conveniences. For a deferred persist failure after the
+handler has run, keep using
+[`PersistFailurePolicy`](crate::PersistFailurePolicy) to decide whether to
+replace the handler's response, since its side effects may already have occurred.
+
 ## The request lifecycle
+
+For ID-token claim authorization, compose baseline and route policies with
+[`ClaimRequirements`](crate::ClaimRequirements), validate them at construction,
+and call [`check_claims`](crate::engine::LoginEngine::check_claims) on the loaded
+session before the application handler. Both adapters can share this policy
+and evaluator; follow the [claim authorization guide](crate::_docs::how_to::authorization)
+for retention rollout, `403` responses, and pending-write handling on denial.
 
 With the helpers in place, the adapter's per-request work is one function.
 The order matters and is the same in every adapter:
@@ -131,7 +196,7 @@ The order matters and is the same in every adapter:
 #         body: Bytes::new(),
 #     }
 # }
-use http::{header, HeaderMap, Method, StatusCode, Uri};
+use http::{HeaderMap, Method, StatusCode, Uri};
 use huskarl_login::{
     PersistFailurePolicy, SessionDriver,
     engine::{is_cors_preflight, LoadedSession, LoginEngine},
@@ -159,17 +224,15 @@ async fn handle_request<SD: SessionDriver>(
     }
 
     // 3. Load and validate the session. This never redirects; it only
-    //    reports which state the request is in.
+    //    reports which state the request is in. For per-route policy, call
+    //    load_session_with(headers, route_requirements) here; any step-up
+    //    challenge captures the effective requirements for its response.
     let loaded = match engine.load_session(headers).await {
         Ok(loaded) => loaded,
         Err(e) => {
             // The session store failed — authentication is unknowable.
-            let status = if e.is_retryable() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            return into_framework_response(engine.render_error(status, "session unavailable"));
+            // Observe the returned error here before rendering the response.
+            return into_framework_response(engine.session_error_response(&e));
         }
     };
 
@@ -190,17 +253,19 @@ async fn handle_request<SD: SessionDriver>(
             resp
         }
 
-        // The access token expired and the refresh failed transiently.
+        // A valid session was presented, but its `acr` or `auth_time` did not
+        // satisfy the request's `AuthRequirements`. Keep the existing session
+        // cookie intact and ask the client to re-authenticate or step up.
+        LoadedSession::StepUpRequired { challenge } => {
+            into_framework_response(engine.respond_to_step_up(headers, uri, &challenge).await)
+        }
+
+        // The access token expired and its refresh is unavailable.
         // Fail the *request*, not the session: a retryable error, never an
         // anonymous fallback or a login redirect (both would misfire against
         // the same unavailable authorization server).
         LoadedSession::RefreshUnavailable => {
-            let mut resp = into_framework_response(
-                engine.render_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable"),
-            );
-            resp.headers
-                .push((header::RETRY_AFTER, HeaderValue::from_static("5")));
-            resp
+            into_framework_response(engine.refresh_unavailable_response())
         }
 
         // Authenticated and fully persisted. `set_cookies` is usually empty;

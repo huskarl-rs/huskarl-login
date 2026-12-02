@@ -58,8 +58,9 @@ impl ActivityPolicy {
 ///
 /// Attach this to [`LoginConfig::upstream_tokens`] when the application or
 /// reverse proxy requires a valid access token to call upstream APIs. When
-/// omitted, the engine operates in login-only mode: no access or refresh tokens
-/// are persisted in the session and no token refreshes are performed.
+/// omitted, the engine operates in login-only mode: new sessions omit access
+/// and refresh tokens, and no token refreshes are performed. Existing sessions
+/// can retain tokens, but the engine does not check their expiry or refresh them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UpstreamTokensConfig {
@@ -346,7 +347,8 @@ pub struct LoginConfig {
     pub retain_claims: Vec<String>,
     /// Opt-in configuration for retaining and refreshing upstream OAuth 2.0
     /// access tokens. When `None` (the default), the engine runs in login-only
-    /// mode and never stores or refreshes access/refresh tokens.
+    /// mode: new sessions omit access/refresh tokens, and existing tokens are
+    /// neither refreshed nor checked for expiry.
     pub upstream_tokens: Option<UpstreamTokensConfig>,
     /// Which requests count as user activity. Only affects sessions with a
     /// liveness store. Defaults to [`ActivityPolicy::FirstParty`].

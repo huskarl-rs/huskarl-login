@@ -72,7 +72,7 @@ use huskarl_login::core::{
 };
 use huskarl_login::engine::LoginEngine;
 use huskarl_login::prelude::*;
-use huskarl_login::{CookieSessionStore, LoginConfig, SessionLifetime};
+use huskarl_login::{CookieSessionStore, LoginConfig};
 use huskarl_reqwest::ReqwestClient;
 
 #[tokio::main]
@@ -111,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = LoginConfig::builder()
         .callback_path("/callback")
         .scope(vec!["openid".to_owned()])
-        .session_lifetime(SessionLifetime::Bounded(Duration::from_secs(8 * 60 * 60)))
+        .max_lifetime(Duration::from_secs(8 * 60 * 60))
         .build()?;
 
     let engine = LoginEngine::builder()
