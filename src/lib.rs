@@ -91,6 +91,7 @@ pub mod session;
 pub mod testing;
 pub mod url;
 
+mod claims;
 mod completed_login;
 mod config;
 mod cookie_session;
@@ -105,6 +106,7 @@ mod test_support;
 
 pub use core::EndpointUrl;
 
+pub use claims::{ClaimRequirements, ClaimRequirementsError, ClaimSnapshot};
 pub use completed_login::CompletedLogin;
 pub use config::{
     ActivityPolicy, AuthRequirements, AuthRequirementsError, ConfigError, InvalidRoutePath,

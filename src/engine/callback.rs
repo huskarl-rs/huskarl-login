@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::{DiagnosticOperation, LoginEngine, LoginResponse, LoginStateCookie};
 use crate::{
     CompletedLogin, DriverLoad, Session, SessionDriver, Timestamp,
-    client::grant::authorization_code::CompleteInput,
+    client::grant::authorization_code::{CompleteInput, CompleteOutput},
     cookie::{
         cookie_attrs, decode_payload, get_cookie, is_valid_oauth_state, login_state_cookie_name,
         login_state_cookie_name_prefix, login_state_cookie_names,
@@ -102,11 +102,10 @@ where
             .complete(&login_state.pending_state, complete_input)
             .await
         {
-            Ok(completed) => CompletedLogin::builder()
-                .token_response(completed.token_response)
-                .maybe_subject(completed.id_token.as_ref().and_then(|jwt| jwt.sub.clone()))
-                .maybe_id_token_claims(completed.id_token.map(|jwt| jwt.claims))
-                .build(),
+            Ok(completed) => match self.prepare_completed_login(completed, &cookie_name) {
+                Ok(completed) => completed,
+                Err(response) => return response,
+            },
             Err(e) => {
                 self.diagnose(DiagnosticOperation::Exchange, &e);
                 self.record_login_complete(&LoginCompleteResult::TokenExchangeFailed, None);
@@ -145,6 +144,28 @@ where
 
         self.record_login_complete(&LoginCompleteResult::Ok, None);
         self.build_callback_redirect(&login_state.original_url, headers, session_cookies)
+    }
+
+    /// Preserves validated JWT metadata for selective claim capture at creation.
+    fn prepare_completed_login(
+        &self,
+        completed: CompleteOutput,
+        cookie_name: &str,
+    ) -> Result<CompletedLogin, LoginResponse> {
+        CompletedLogin::from_validated(
+            completed.token_response,
+            completed.id_token,
+            !self.config.retain_claims.is_empty(),
+        )
+        .map_err(|error| {
+            self.diagnose(DiagnosticOperation::Create, &error);
+            self.record_login_complete(&LoginCompleteResult::SessionCreateFailed, None);
+            self.callback_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to prepare session claims",
+                cookie_name,
+            )
+        })
     }
 
     /// Best-effort: whether the request already carries a session that passes

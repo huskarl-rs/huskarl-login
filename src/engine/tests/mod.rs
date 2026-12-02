@@ -515,8 +515,9 @@ impl SessionDriver for MockSessionStore {
                     max_lifetime,
                     upstream_default_lifetime,
                     retain_id_token,
+                    &[],
                     Timestamp::now(),
-                ),
+                )?,
             },
             vec![],
         ))
@@ -837,6 +838,7 @@ fn token_response_fixture() -> crate::client::grant::core::TokenResponse {
 }
 
 mod callback;
+mod claims;
 mod construction;
 mod logout;
 mod persist;

@@ -30,6 +30,7 @@ impl<E: ExternalSessionStore> SessionDriver for StoreBackedSessionStore<E> {
         self.max_lifetime = policy.max_lifetime();
         self.upstream_default_lifetime = policy.upstream_default_lifetime();
         self.retain_id_token = policy.retain_id_token();
+        self.retained_claims = policy.retained_claims().to_vec();
         self.clock = policy.clock();
         Ok(())
     }

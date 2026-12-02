@@ -19,8 +19,9 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AuthRequirements, ConfigError, DefaultErrorPage, ErrorPage, InvalidSessionReason, LoginConfig,
-    SessionDriver, SessionError, SessionErrorKind, Timestamp,
+    AuthRequirements, ClaimRequirements, ClaimRequirementsError, ConfigError, DefaultErrorPage,
+    ErrorPage, InvalidSessionReason, LoginConfig, Session, SessionDriver, SessionError,
+    SessionErrorKind, Timestamp,
     client::grant::{
         authorization_code::{AuthorizationCodeGrant, PendingState},
         core::OAuth2ExchangeGrant as _,
@@ -294,6 +295,7 @@ where
                     .map(|cfg| cfg.default_token_lifetime),
             )
             .retain_id_token(config.logout.as_ref().is_some_and(|l| l.retain_id_token))
+            .retained_claims(config.retain_claims.clone())
             .maybe_metrics_name(metrics_name.as_deref())
             .browser_callback_path(config.browser_callback_path.clone())
             .maybe_browser_logout_path(config.browser_logout_path.clone())
@@ -413,6 +415,52 @@ where
             self.build_error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         resp.push_rendered_header(header::ALLOW, HeaderValue::from_static(allow));
         resp
+    }
+
+    /// Validates claim policy against this engine's configured retention.
+    /// Adapters should call this for every composed baseline/route policy
+    /// during construction, before accepting requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClaimRequirementsError`] for malformed policy or a referenced
+    /// path not selected in [`LoginConfig::retain_claims`].
+    pub fn validate_claim_requirements(
+        &self,
+        requirements: &ClaimRequirements,
+    ) -> Result<(), ClaimRequirementsError> {
+        requirements.validate_retention(&self.config.retain_claims)
+    }
+
+    /// Checks authorization against a loaded session's login-time claim snapshot.
+    /// `false` means access is forbidden; use [`claim_denied_response`](Self::claim_denied_response).
+    /// Existing sessions missing required claims fail closed. No I/O, refresh,
+    /// reauthentication, or session teardown is performed.
+    ///
+    /// Adapters own path matching and compose baseline and route policies with
+    /// [`ClaimRequirements::tighten`]. Run this before the application handler,
+    /// preserving owed cookies and pending writes even when access is denied.
+    /// Session-loading methods enforce authentication only; they do not invoke
+    /// this authorization check automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClaimRequirementsError`] for invalid policy or retention
+    /// configuration. This is a configuration failure, not a user denial.
+    pub fn check_claims(
+        &self,
+        session: &SD::SessionType,
+        requirements: &ClaimRequirements,
+    ) -> Result<bool, ClaimRequirementsError> {
+        self.validate_claim_requirements(requirements)?;
+        Ok(requirements.satisfied_by(session.claim_snapshot()))
+    }
+
+    /// Renders the default `403 Forbidden` authorization denial through the
+    /// configured [`ErrorPage`] with `Cache-Control: no-store`. The message
+    /// does not include claim values, and the session is retained for other routes.
+    pub fn claim_denied_response(&self) -> LoginResponse {
+        self.build_error_response(StatusCode::FORBIDDEN, "access denied")
     }
 
     /// Produces the default response for [`LoadedSession::RefreshUnavailable`].

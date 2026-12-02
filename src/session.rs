@@ -34,6 +34,7 @@ pub struct SessionPolicy {
     max_lifetime: std::time::Duration,
     upstream_default_lifetime: Option<std::time::Duration>,
     retain_id_token: bool,
+    retained_claims: Vec<String>,
     metrics_name: Option<String>,
     browser_callback_path: RoutePath,
     browser_logout_path: Option<RoutePath>,
@@ -101,6 +102,7 @@ impl SessionPolicy {
         max_lifetime: std::time::Duration,
         upstream_default_lifetime: Option<std::time::Duration>,
         #[builder(default)] retain_id_token: bool,
+        #[builder(default)] retained_claims: Vec<String>,
         metrics_name: Option<&str>,
         browser_callback_path: RoutePath,
         browser_logout_path: Option<RoutePath>,
@@ -111,6 +113,7 @@ impl SessionPolicy {
             max_lifetime,
             upstream_default_lifetime,
             retain_id_token,
+            retained_claims,
             metrics_name: metrics_name.map(str::to_owned),
             browser_callback_path,
             browser_logout_path,
@@ -135,6 +138,10 @@ impl SessionPolicy {
 
     pub(crate) fn retain_id_token(&self) -> bool {
         self.retain_id_token
+    }
+
+    pub(crate) fn retained_claims(&self) -> &[String] {
+        &self.retained_claims
     }
 
     pub(crate) fn metrics_name(&self) -> Option<&str> {
@@ -339,7 +346,7 @@ pub trait SessionDriver: sealed::Sealed + MaybeSendSync {
     /// naming and the `Secure` attribute; `max_lifetime` clamps the cookie
     /// `Max-Age` and freezes `expire_at`; `upstream_default_lifetime` enables
     /// upstream token capture; `retain_id_token` retains the raw ID token for
-    /// logout hints;
+    /// logout hints; `retained_claims` selects login-time authorization data;
     /// `metrics_name` becomes the `name` label on every counter
     /// the driver emits (`None` uses the empty string). The driver inherits the
     /// grant's clock for session creation and remaining cookie lifetimes.

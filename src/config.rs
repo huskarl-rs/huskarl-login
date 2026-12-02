@@ -12,6 +12,7 @@ use std::time::Duration;
 use http::HeaderMap;
 
 use crate::{
+    claims::validate_claim_paths,
     cookie::CookieName,
     core::EndpointUrl,
     engine::{is_cross_site_request, is_navigation_request},
@@ -337,6 +338,12 @@ pub struct LoginConfig {
     /// and [`LoginEngine::redirect_to_login_with`](crate::engine::LoginEngine::redirect_to_login_with).
     /// An empty baseline ACR set is rejected during configuration and engine construction.
     pub auth_requirements: Option<AuthRequirements>,
+    /// Exact JSON Pointers to validated ID-token claims to retain for
+    /// authorization, such as `/groups`, `/email_verified`, or
+    /// `/realm_access/roles`. Empty by default. Only selected values are stored;
+    /// `/sub` is also available. Raw ID-token retention is independent.
+    /// Snapshots are captured at login and preserved during access-token refresh.
+    pub retain_claims: Vec<String>,
     /// Opt-in configuration for retaining and refreshing upstream OAuth 2.0
     /// access tokens. When `None` (the default), the engine runs in login-only
     /// mode and never stores or refreshes access/refresh tokens.
@@ -399,6 +406,8 @@ impl LoginConfig {
         )?;
         validate_post_logout_redirect_uri(self.logout.as_ref())?;
         validate_auth_requirements(self.auth_requirements.as_ref())?;
+        validate_claim_paths(&self.retain_claims)
+            .map_err(|source| ConfigError::InvalidClaimRetention { source })?;
 
         if let Some(prefix) = &self.strip_prefix {
             if prefix.strip_from(self.callback_path.as_str()).is_none() {
@@ -465,6 +474,10 @@ impl LoginConfig {
         /// Baseline authentication assurance (`acr`) and freshness (`max_age`)
         /// requirements enforced on callback and on every session load.
         auth_requirements: Option<AuthRequirements>,
+        /// Exact non-root JSON Pointers of validated ID-token claims selected
+        /// for authorization snapshots. Omit to retain no additional claims.
+        #[builder(default)]
+        retain_claims: Vec<String>,
         /// Opt-in configuration for retaining and refreshing upstream OAuth 2.0
         /// access tokens. Omit for login-only sessions.
         upstream_tokens: Option<UpstreamTokensConfig>,
@@ -561,6 +574,8 @@ impl LoginConfig {
         })?;
         validate_durations(max_lifetime, upstream_tokens.as_ref(), login_state_ttl)?;
         validate_auth_requirements(auth_requirements.as_ref())?;
+        validate_claim_paths(&retain_claims)
+            .map_err(|source| ConfigError::InvalidClaimRetention { source })?;
 
         // The `base_path` prefix joined to `callback_path` (minus any
         // `strip_prefix`). Both are already validated `RoutePath`s, but the
@@ -580,6 +595,7 @@ impl LoginConfig {
             scope,
             max_lifetime,
             auth_requirements,
+            retain_claims,
             upstream_tokens,
             activity_policy,
             login_state_ttl,

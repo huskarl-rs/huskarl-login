@@ -24,6 +24,29 @@ pub(crate) fn token_receipt(at: Timestamp) -> crate::client::grant::core::TokenR
     crate::client::grant::core::TokenReceipt::capture(&crate::core::time::ManualTime::new(at))
 }
 
+/// A completed OIDC login with profile, array, nested, and unselected claims.
+pub(crate) fn completed_with_authorization_claims() -> crate::CompletedLogin {
+    let response = crate::client::grant::core::RawTokenResponse::builder()
+        .access_token(crate::core::secrets::SecretString::new("access-token"))
+        .id_token("raw.id.token")
+        .token_type("Bearer")
+        .build()
+        .into_token_response_with_receipt(None, token_receipt(Timestamp::now()))
+        .unwrap();
+    let claims = serde_json::from_value(serde_json::json!({
+        "groups": ["staff", "billing"],
+        "email_verified": true,
+        "realm_access": {"roles": ["reader"], "private": "unselected-nested-value"},
+        "unselected": "unselected-private-value"
+    }))
+    .unwrap();
+    crate::CompletedLogin::builder()
+        .token_response(response)
+        .subject("user-1".to_owned())
+        .id_token_claims(claims)
+        .build()
+}
+
 /// A successful rotation response with a controlled token and issuance time.
 pub(crate) fn rotating_token_response(
     token: &str,

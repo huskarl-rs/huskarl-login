@@ -9,7 +9,7 @@ use http::{HeaderValue, header::InvalidHeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AuthRequirements, Timestamp,
+    AuthRequirements, ClaimSnapshot, SessionError, Timestamp,
     client::{
         grant::core::TokenResponse,
         token::{IdToken, RefreshToken},
@@ -191,6 +191,12 @@ pub struct SessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[builder(into)]
     pub acr: Option<String>,
+    /// Selected validated ID-token claims used for authorization. Empty for
+    /// legacy sessions and when [`LoginConfig::retain_claims`](crate::LoginConfig::retain_claims)
+    /// is unconfigured. Access-token refresh preserves this login-time snapshot.
+    #[serde(default, skip_serializing_if = "ClaimSnapshot::is_empty")]
+    #[builder(default)]
+    pub claim_snapshot: ClaimSnapshot,
     /// Raw ID token retained for `id_token_hint` on RP-Initiated Logout when
     /// [`LogoutConfig::retain_id_token`](crate::LogoutConfig::retain_id_token)
     /// is enabled.
@@ -240,8 +246,9 @@ impl SessionState {
         max_lifetime: Duration,
         upstream_default_lifetime: Option<Duration>,
         retain_id_token: bool,
+        retained_claims: &[String],
         now: Timestamp,
-    ) -> Self {
+    ) -> Result<Self, SessionError> {
         let token_response = completed.token_response();
         let claims = completed.id_token_claims();
 
@@ -260,17 +267,18 @@ impl SessionState {
             UpstreamTokens::from_token_response(token_response, default_lifetime)
         });
 
-        Self {
+        Ok(Self {
             sub,
             sid,
             auth_time,
             acr,
+            claim_snapshot: ClaimSnapshot::capture(completed, retained_claims)?,
             id_token,
             upstream_tokens,
             created_at: now,
             expire_at: now.checked_add(max_lifetime).unwrap_or(Timestamp::MAX),
             terminated: false,
-        }
+        })
     }
 
     /// Applies a token-refresh response to this session's upstream token state.
@@ -345,6 +353,12 @@ pub trait Session {
         self.state().acr.as_deref()
     }
 
+    /// The selected validated claim values captured at login. Missing claims
+    /// fail membership checks; refreshing access tokens does not reload them.
+    fn claim_snapshot(&self) -> &ClaimSnapshot {
+        &self.state().claim_snapshot
+    }
+
     /// The ID token, if retained for `id_token_hint` on logout.
     ///
     /// Defaults to [`SessionState::id_token`], which is populated automatically
@@ -403,7 +417,8 @@ mod tests {
         let completed = crate::CompletedLogin::builder()
             .token_response(crate::test_support::rotating_token_response("rt", base))
             .build();
-        let state = SessionState::from_completed(&completed, Duration::MAX, None, false, base);
+        let state = SessionState::from_completed(&completed, Duration::MAX, None, false, &[], base)
+            .unwrap();
         assert_eq!(state.expire_at, Timestamp::MAX);
         assert!(crate::cookie::encode_payload(&state).is_ok());
     }
@@ -423,7 +438,7 @@ mod tests {
             .build();
 
         let state =
-            SessionState::from_completed(&completed, DAY, Some(HOUR), false, at(DAY));
+            SessionState::from_completed(&completed, DAY, Some(HOUR), false, &[], at(DAY)).unwrap();
 
         assert_eq!(state.upstream_tokens.unwrap().token_expiry, Timestamp::MAX);
     }
@@ -443,12 +458,12 @@ mod tests {
             .build();
 
         let state =
-            SessionState::from_completed(&completed, DAY, None, false, at(DAY));
+            SessionState::from_completed(&completed, DAY, None, false, &[], at(DAY)).unwrap();
         assert!(state.upstream_tokens.is_none());
         assert!(state.id_token.is_none());
 
         let state_with_id =
-            SessionState::from_completed(&completed, DAY, None, true, at(DAY));
+            SessionState::from_completed(&completed, DAY, None, true, &[], at(DAY)).unwrap();
         assert_eq!(
             state_with_id.id_token.as_ref().map(IdToken::token),
             Some("raw.id.token")

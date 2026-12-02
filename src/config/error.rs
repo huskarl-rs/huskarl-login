@@ -3,6 +3,7 @@
 use snafu::Snafu;
 
 use super::AuthRequirementsError;
+use crate::ClaimRequirementsError;
 
 /// Configuration errors from building a [`LoginConfig`](super::LoginConfig),
 /// [`LogoutConfig`](super::LogoutConfig), or
@@ -10,6 +11,12 @@ use super::AuthRequirementsError;
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum ConfigError {
+    /// A selected authorization-claim path is malformed.
+    #[snafu(display("invalid claim retention: {source}"))]
+    InvalidClaimRetention {
+        /// Why the selected claim path was rejected.
+        source: ClaimRequirementsError,
+    },
     /// The baseline authentication requirements cannot be satisfied.
     #[snafu(display("invalid authentication requirements: {source}"))]
     InvalidAuthRequirements {

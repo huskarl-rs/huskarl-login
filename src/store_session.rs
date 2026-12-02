@@ -74,6 +74,7 @@ pub struct StoreBackedSessionStore<E: ExternalSessionStore> {
     /// Whether to retain the raw ID token in [`SessionState::id_token`](crate::SessionState::id_token)
     /// for `id_token_hint` on logout.
     retain_id_token: bool,
+    retained_claims: Vec<String>,
 }
 
 #[bon::bon]
@@ -116,6 +117,7 @@ impl<E: ExternalSessionStore> StoreBackedSessionStore<E> {
             max_lifetime: max_age,
             upstream_default_lifetime: None,
             retain_id_token: false,
+            retained_claims: Vec::new(),
         }
     }
 }

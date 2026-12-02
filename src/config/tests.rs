@@ -15,6 +15,23 @@ fn default_policy_config() -> LoginConfig {
 }
 
 #[test]
+fn claim_retention_rejects_invalid_json_pointer_configuration() {
+    for path in ["groups", "", "/bad~2"] {
+        let result = LoginConfig::builder()
+            .callback_path("/callback")
+            .scope(vec![])
+            .max_lifetime(Duration::from_hours(8))
+            .retain_claims(vec![path.to_owned()])
+            .build();
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidClaimRetention { .. })
+        ));
+    }
+    assert_eq!(default_policy_config().retain_claims, [] as [String; 0]);
+}
+
+#[test]
 fn login_config_defaults_to_login_only_without_upstream_tokens() {
     let config = default_policy_config();
     assert!(config.upstream_tokens.is_none());

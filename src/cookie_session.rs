@@ -160,6 +160,7 @@ pub struct CookieSessionStore<C = CookieSession> {
     /// Whether to retain the raw ID token in [`SessionState::id_token`] for
     /// `id_token_hint` on logout.
     retain_id_token: bool,
+    retained_claims: Vec<String>,
 }
 
 #[bon::bon]
@@ -215,6 +216,7 @@ impl<C> CookieSessionStore<C> {
             max_lifetime: max_age,
             upstream_default_lifetime: None,
             retain_id_token: false,
+            retained_claims: Vec::new(),
         }
     }
 }
@@ -467,6 +469,7 @@ impl<C: CookiePayload> SessionDriver for CookieSessionStore<C> {
         self.max_lifetime = policy.max_lifetime();
         self.upstream_default_lifetime = policy.upstream_default_lifetime();
         self.retain_id_token = policy.retain_id_token();
+        self.retained_claims = policy.retained_claims().to_vec();
         self.clock = policy.clock();
         Ok(())
     }
@@ -496,8 +499,9 @@ impl<C: CookiePayload> SessionDriver for CookieSessionStore<C> {
             self.max_lifetime,
             self.upstream_default_lifetime,
             self.retain_id_token,
+            &self.retained_claims,
             self.clock.now(),
-        );
+        )?;
         let session = self.enricher.build_session(state, &completed).await?;
         let cookies = self.save_session(&session, headers).await?;
         Ok((session, cookies))

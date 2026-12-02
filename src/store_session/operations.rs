@@ -79,8 +79,9 @@ impl<E: ExternalSessionStore> StoreBackedSessionStore<E> {
                 self.max_lifetime,
                 self.upstream_default_lifetime,
                 self.retain_id_token,
+                &self.retained_claims,
                 self.clock.now(),
-            ),
+            )?,
         };
 
         let session = self.enricher.build_session(seed, completed).await?;
